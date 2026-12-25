@@ -26,6 +26,7 @@ This document enables any autonomous coding agent to install, deploy, verify, an
   * `subscriptions` (`A1:O1`): `id | service | plan | price | currency | billing_cycle | next_renewal | auto_renew | payment_last4 | cancel_url | status | decision | notes | added_at | updated_at`
   * `care_log` (`A1:M1`): `id | person | logged_at | type | value | unit | medication | dose | notes | episode | status | added_at | updated_at`
   * `journal` (`A1:L1`): `id | entry_date | kind | title | body | mood | tags | source | progress | status | added_at | updated_at`
+  * `books` (`A1:R1`): `id | title | author | format | location | status | decision | current_page | total_pages | percent | current_chapter | last_read_at | last_summary | rating | tags | notes | added_at | updated_at`
   * Keep `status` (`active`, `consumed`, `discarded`) instead of deleting rows to preserve 12+ month retention.
   * `ensureInitialized()` automatically creates missing tabs and appends missing trailing header columns (e.g. `items!L1:M1`) without modifying existing tabs or rows.
 

@@ -167,6 +167,27 @@ export const JOURNAL_HEADERS = [
   'updated_at',
 ];
 
+export const BOOKS_HEADERS = [
+  'id',
+  'title',
+  'author',
+  'format',
+  'location',
+  'status',
+  'decision',
+  'current_page',
+  'total_pages',
+  'percent',
+  'current_chapter',
+  'last_read_at',
+  'last_summary',
+  'rating',
+  'tags',
+  'notes',
+  'added_at',
+  'updated_at',
+];
+
 const TORONTO_TZ = 'America/Toronto';
 
 export function getTorontoToday(now = new Date()) {
@@ -403,6 +424,9 @@ export async function ensureInitialized() {
       if (!existingTitles.has('journal')) {
         requests.push({ addSheet: { properties: { title: 'journal' } } });
       }
+      if (!existingTitles.has('books')) {
+        requests.push({ addSheet: { properties: { title: 'books' } } });
+      }
       if (requests.length > 0) {
         await sheetsFetch(`${SHEETS_API}/${encodedId}:batchUpdate`, {
           method: 'POST',
@@ -411,7 +435,7 @@ export async function ensureInitialized() {
       }
 
       const headerBatch = await sheetsFetch(
-        `${SHEETS_API}/${encodedId}/values:batchGet?ranges=items!A1:M1&ranges=inventory_log!A1:G1&ranges=recipes!A1:L1&ranges=receipts!A1:F1&ranges=budgets!A1:E1&ranges=gym_equipment!A1:K1&ranges=kitchen_tools!A1:M1&ranges=purchases!A1:U1&ranges=subscriptions!A1:O1&ranges=care_log!A1:M1&ranges=journal!A1:L1`
+        `${SHEETS_API}/${encodedId}/values:batchGet?ranges=items!A1:M1&ranges=inventory_log!A1:G1&ranges=recipes!A1:L1&ranges=receipts!A1:F1&ranges=budgets!A1:E1&ranges=gym_equipment!A1:K1&ranges=kitchen_tools!A1:M1&ranges=purchases!A1:U1&ranges=subscriptions!A1:O1&ranges=care_log!A1:M1&ranges=journal!A1:L1&ranges=books!A1:R1`
       );
       const ranges = headerBatch.valueRanges || [];
       const itemsHeaderRow = ranges[0]?.values?.[0] || [];
@@ -425,6 +449,7 @@ export async function ensureInitialized() {
       const subscriptionsHeaderMissing = !ranges[8]?.values || ranges[8].values.length === 0;
       const careLogHeaderMissing = !ranges[9]?.values || ranges[9].values.length === 0;
       const journalHeaderMissing = !ranges[10]?.values || ranges[10].values.length === 0;
+      const booksHeaderMissing = !ranges[11]?.values || ranges[11].values.length === 0;
 
       const headerUpdates = [];
       if (itemsHeaderRow.length === 0) {
@@ -465,6 +490,9 @@ export async function ensureInitialized() {
       }
       if (journalHeaderMissing) {
         headerUpdates.push({ range: 'journal!A1:L1', values: [JOURNAL_HEADERS] });
+      }
+      if (booksHeaderMissing) {
+        headerUpdates.push({ range: 'books!A1:R1', values: [BOOKS_HEADERS] });
       }
       if (headerUpdates.length > 0) {
         await sheetsFetch(`${SHEETS_API}/${encodedId}/values:batchUpdate`, {
@@ -1413,5 +1441,118 @@ export async function updateJournalEntryRow(rowNumber, expectedId, entry) {
     expectedId,
     rowValues: journalEntryToRow(entry),
     label: 'Journal entry',
+  });
+}
+
+export function computeBookPercent({ current_page, total_pages, percent }) {
+  if (percent !== undefined && percent !== null && percent !== '') {
+    const p = Number(percent);
+    if (Number.isFinite(p)) {
+      return Math.min(100, Math.max(0, Math.round(p * 10) / 10));
+    }
+  }
+  if (
+    current_page !== undefined &&
+    current_page !== null &&
+    current_page !== '' &&
+    total_pages !== undefined &&
+    total_pages !== null &&
+    total_pages !== ''
+  ) {
+    const cp = Number(current_page);
+    const tp = Number(total_pages);
+    if (Number.isFinite(cp) && Number.isFinite(tp) && tp > 0) {
+      return Math.min(100, Math.max(0, Math.round((cp / tp) * 1000) / 10));
+    }
+  }
+  return null;
+}
+
+function parseOptionalNum(raw) {
+  if (raw === '' || raw === undefined || raw === null) return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+function rowToBook(row, rowNumber) {
+  return {
+    rowNumber,
+    id: row[0] || '',
+    title: row[1] || '',
+    author: row[2] || '',
+    format: row[3] || 'other',
+    location: row[4] || '',
+    status: row[5] || 'unread',
+    decision: row[6] || 'keep',
+    current_page: parseOptionalNum(row[7]),
+    total_pages: parseOptionalNum(row[8]),
+    percent: parseOptionalNum(row[9]),
+    current_chapter: row[10] || '',
+    last_read_at: row[11] || '',
+    last_summary: row[12] || '',
+    rating: parseOptionalNum(row[13]),
+    tags: row[14] || '',
+    notes: row[15] || '',
+    added_at: row[16] || '',
+    updated_at: row[17] || '',
+  };
+}
+
+function bookToRow(b) {
+  return [
+    b.id,
+    b.title || '',
+    b.author || '',
+    b.format || 'other',
+    b.location || '',
+    b.status || 'unread',
+    b.decision || 'keep',
+    b.current_page === null || b.current_page === undefined ? '' : b.current_page,
+    b.total_pages === null || b.total_pages === undefined ? '' : b.total_pages,
+    b.percent === null || b.percent === undefined ? '' : b.percent,
+    b.current_chapter || '',
+    b.last_read_at || '',
+    b.last_summary || '',
+    b.rating === null || b.rating === undefined ? '' : b.rating,
+    b.tags || '',
+    b.notes || '',
+    b.added_at,
+    b.updated_at,
+  ];
+}
+
+export async function getAllBooks() {
+  const spreadsheetId = await ensureInitialized();
+  const encodedId = encodeURIComponent(spreadsheetId);
+  const data = await sheetsFetch(
+    `${SHEETS_API}/${encodedId}/values/books!A2:R?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING`
+  );
+  return (data.values || [])
+    .map((row, idx) => rowToBook(row, idx + 2))
+    .filter((b) => b.id || b.title);
+}
+
+export async function appendBooks(list) {
+  return withWriteLock(async () => {
+    const spreadsheetId = await ensureInitialized();
+    const encodedId = encodeURIComponent(spreadsheetId);
+    await sheetsFetch(
+      `${SHEETS_API}/${encodedId}/values/books!A:R:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ values: list.map(bookToRow) }),
+      }
+    );
+  });
+}
+
+export async function updateBookRow(rowNumber, expectedId, book) {
+  return updateRowById({
+    tab: 'books',
+    lastCol: 'R',
+    rowNumber,
+    expectedId,
+    rowValues: bookToRow(book),
+    label: 'Book',
   });
 }

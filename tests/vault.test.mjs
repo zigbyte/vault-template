@@ -9,7 +9,9 @@ import { computeDoseStatus, createVaultServer } from '../index.mjs';
 import {
   addDaysToYyyyMmDd,
   addMonthsClamped,
+  BOOKS_HEADERS,
   CARE_LOG_HEADERS,
+  computeBookPercent,
   computePurchaseDerivedDates,
   ensureInitialized,
   getTorontoIsoNow,
@@ -75,7 +77,7 @@ test('renewal window across month and year boundaries (including leap year)', ()
   assert.equal(addDaysToYyyyMmDd('2025-02-28', 2), '2025-03-02');
 });
 
-test('ensureInitialized is idempotent on a sheet with the 9 existing tabs', async () => {
+test('ensureInitialized is idempotent on a sheet with all 11 existing tabs', async () => {
   resetInitCacheForTest();
   const prevSheetId = process.env.GOOGLE_SPREADSHEET_ID;
   const prevSa = process.env.GOOGLE_SERVICE_ACCOUNT_JSON;
@@ -118,10 +120,18 @@ test('ensureInitialized is idempotent on a sheet with the 9 existing tabs', asyn
             { properties: { title: 'kitchen_tools' } },
             { properties: { title: 'purchases' } },
             { properties: { title: 'subscriptions' } },
+            { properties: { title: 'care_log' } },
+            { properties: { title: 'journal' } },
           ],
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
+    }
+    if (u.includes('ranges=books!A2:A2')) {
+      return new Response(JSON.stringify({ valueRanges: [{ values: [['bk-001']] }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
     }
     if (u.includes('/values:batchGet')) {
       return new Response(
@@ -136,8 +146,9 @@ test('ensureInitialized is idempotent on a sheet with the 9 existing tabs', asyn
             { values: [KITCHEN_TOOLS_HEADERS] },
             { values: [PURCHASES_HEADERS] },
             { values: [SUBSCRIPTIONS_HEADERS] },
-            { values: [] }, // care_log missing
-            { values: [] }, // journal missing
+            { values: [CARE_LOG_HEADERS] },
+            { values: [JOURNAL_HEADERS] },
+            { values: [] }, // books missing
           ],
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
@@ -157,17 +168,16 @@ test('ensureInitialized is idempotent on a sheet with the 9 existing tabs', asyn
     assert.ok(batchUpdateCall);
     assert.deepEqual(
       batchUpdateCall.body.requests.map((r) => r.addSheet.properties.title),
-      ['care_log', 'journal']
+      ['books']
     );
 
     const valuesBatchUpdate = calls.find((c) => c.url.includes('/values:batchUpdate'));
     assert.ok(valuesBatchUpdate);
     assert.deepEqual(
       valuesBatchUpdate.body.data.map((d) => d.range),
-      ['care_log!A1:M1', 'journal!A1:L1']
+      ['books!A1:R1']
     );
-    assert.deepEqual(valuesBatchUpdate.body.data[0].values[0], CARE_LOG_HEADERS);
-    assert.deepEqual(valuesBatchUpdate.body.data[1].values[0], JOURNAL_HEADERS);
+    assert.deepEqual(valuesBatchUpdate.body.data[0].values[0], BOOKS_HEADERS);
 
     // Second call is idempotent (cached, no extra Sheets calls)
     const countAfterFirst = calls.length;
@@ -189,7 +199,7 @@ test('ensureInitialized is idempotent on a sheet with the 9 existing tabs', asyn
   }
 });
 
-test('stdio MCP server exports non-empty inputSchema.properties for all 32 parameterized tools', async () => {
+test('stdio MCP server exports non-empty inputSchema.properties for all 35 parameterized tools', async () => {
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [path.join(VAULT_ROOT, 'index.mjs')],
@@ -200,7 +210,7 @@ test('stdio MCP server exports non-empty inputSchema.properties for all 32 param
 
   try {
     const { tools } = await client.listTools();
-    assert.equal(tools.length, 33);
+    assert.equal(tools.length, 36);
 
     const emptySchemaTools = tools.filter(
       (t) => !t.inputSchema?.properties || Object.keys(t.inputSchema.properties).length === 0
@@ -208,7 +218,7 @@ test('stdio MCP server exports non-empty inputSchema.properties for all 32 param
     assert.deepEqual(
       emptySchemaTools.map((t) => t.name),
       ['get_inventory_summary'],
-      'Only get_inventory_summary should have empty properties; all other 32 tools must expose parameters'
+      'Only get_inventory_summary should have empty properties; all other 35 tools must expose parameters'
     );
 
     const checkedTools = [
@@ -225,6 +235,9 @@ test('stdio MCP server exports non-empty inputSchema.properties for all 32 param
       'add_journal_entries',
       'update_journal_entry',
       'list_journal_entries',
+      'add_books',
+      'update_book',
+      'list_books',
     ];
     for (const name of checkedTools) {
       const tool = tools.find((t) => t.name === name);
@@ -313,6 +326,12 @@ test('update_purchase works by id and order_number, rejects missing identifier, 
         JSON.stringify({ valueRanges: [{ values: [['pur-001']] }] }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
+    }
+    if (u.includes('ranges=books!A2:A2')) {
+      return new Response(JSON.stringify({ valueRanges: [{ values: [['bk-001']] }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
     }
     if (u.includes('/values:batchGet')) {
       return new Response(
@@ -605,6 +624,12 @@ test('journal entry_date defaults to Toronto today at 23:30 local and keyword se
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }
+    if (u.includes('ranges=books!A2:A2')) {
+      return new Response(JSON.stringify({ valueRanges: [{ values: [['bk-001']] }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
     if (u.includes('/values:batchGet')) {
       return new Response(
         JSON.stringify({
@@ -680,6 +705,223 @@ test('journal entry_date defaults to Toronto today at 23:30 local and keyword se
       arguments: { id: 'jrn-001' },
     });
     assert.equal(emptyPatchRes.isError, true);
+  } finally {
+    await client.close();
+    await server.close();
+    globalThis.fetch = origFetch;
+    resetInitCacheForTest();
+    if (prevSheetId === undefined) delete process.env.GOOGLE_SPREADSHEET_ID;
+    else process.env.GOOGLE_SPREADSHEET_ID = prevSheetId;
+    if (prevSa !== undefined) process.env.GOOGLE_SERVICE_ACCOUNT_JSON = prevSa;
+    if (prevClientId === undefined) delete process.env.GOOGLE_CLIENT_ID;
+    else process.env.GOOGLE_CLIENT_ID = prevClientId;
+    if (prevClientSecret === undefined) delete process.env.GOOGLE_CLIENT_SECRET;
+    else process.env.GOOGLE_CLIENT_SECRET = prevClientSecret;
+    if (prevRefresh === undefined) delete process.env.GOOGLE_REFRESH_TOKEN;
+    else process.env.GOOGLE_REFRESH_TOKEN = prevRefresh;
+  }
+});
+
+test('books percent auto-calc, explicit override, last_read_at Toronto auto-stamp, and filters', async () => {
+  assert.equal(computeBookPercent({ current_page: 125, total_pages: 300 }), 41.7);
+  assert.equal(computeBookPercent({ current_page: 125, total_pages: 300, percent: 55.4 }), 55.4);
+  assert.equal(computeBookPercent({ current_page: 50, total_pages: 0 }), null);
+
+  resetInitCacheForTest();
+  const prevSheetId = process.env.GOOGLE_SPREADSHEET_ID;
+  const prevSa = process.env.GOOGLE_SERVICE_ACCOUNT_JSON;
+  const prevClientId = process.env.GOOGLE_CLIENT_ID;
+  const prevClientSecret = process.env.GOOGLE_CLIENT_SECRET;
+  const prevRefresh = process.env.GOOGLE_REFRESH_TOKEN;
+  const origFetch = globalThis.fetch;
+
+  process.env.GOOGLE_SPREADSHEET_ID = '1TestSheetId1234567890';
+  delete process.env.GOOGLE_SERVICE_ACCOUNT_JSON;
+  process.env.GOOGLE_CLIENT_ID = 'test-client-id';
+  process.env.GOOGLE_CLIENT_SECRET = 'test-client-secret';
+  process.env.GOOGLE_REFRESH_TOKEN = 'test-refresh-token';
+
+  const bookRows = [
+    [
+      'bk-001',
+      'Designing Data-Intensive Applications',
+      'Martin Kleppmann',
+      'epub',
+      'ZigReader',
+      'reading',
+      'keep',
+      150,
+      600,
+      25,
+      'Ch 4',
+      '2026-12-20',
+      'Covered replication.',
+      5,
+      'systems, distributed',
+      'Highlight ch 5',
+      '2026-12-01T12:00:00Z',
+      '2026-12-20T12:00:00Z',
+    ],
+    [
+      'bk-002',
+      'The Art of Fermentation',
+      'Sandor Katz',
+      'hardcover',
+      'bedroom shelf',
+      'paused',
+      'donate',
+      40,
+      500,
+      8,
+      'Ch 2',
+      '2026-11-10',
+      'Wild yeast starters.',
+      4,
+      'cooking, fermentation',
+      'Heavy hardcover',
+      '2026-11-01T12:00:00Z',
+      '2026-11-10T12:00:00Z',
+    ],
+  ];
+
+  globalThis.fetch = async (url, init = {}) => {
+    const u = decodeURIComponent(String(url));
+    if (u.startsWith('https://oauth2.googleapis.com/token')) {
+      return new Response(JSON.stringify({ access_token: 'mock-token', expires_in: 3600 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (u.includes('?fields=sheets.properties.title')) {
+      return new Response(
+        JSON.stringify({
+          sheets: [
+            { properties: { title: 'items' } },
+            { properties: { title: 'inventory_log' } },
+            { properties: { title: 'recipes' } },
+            { properties: { title: 'receipts' } },
+            { properties: { title: 'budgets' } },
+            { properties: { title: 'gym_equipment' } },
+            { properties: { title: 'kitchen_tools' } },
+            { properties: { title: 'purchases' } },
+            { properties: { title: 'subscriptions' } },
+            { properties: { title: 'care_log' } },
+            { properties: { title: 'journal' } },
+            { properties: { title: 'books' } },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (u.includes('ranges=books!A2:A2')) {
+      return new Response(JSON.stringify({ valueRanges: [{ values: [['bk-001']] }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (u.includes('/values:batchGet')) {
+      return new Response(
+        JSON.stringify({
+          valueRanges: [
+            { values: [ITEMS_HEADERS] },
+            { values: [['id']] },
+            { values: [['id']] },
+            { values: [['id']] },
+            { values: [['id']] },
+            { values: [GYM_EQUIPMENT_HEADERS] },
+            { values: [KITCHEN_TOOLS_HEADERS] },
+            { values: [PURCHASES_HEADERS] },
+            { values: [SUBSCRIPTIONS_HEADERS] },
+            { values: [CARE_LOG_HEADERS] },
+            { values: [JOURNAL_HEADERS] },
+            { values: [BOOKS_HEADERS] },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (u.includes('/values/books!A2:R')) {
+      return new Response(JSON.stringify({ values: bookRows }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({}), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+
+  const server = createVaultServer();
+  const client = new Client({ name: 'books-test-client', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+  try {
+    // 1. add_books auto-calculates percent & respects explicit override
+    const addRes = await client.callTool({
+      name: 'add_books',
+      arguments: {
+        items: [
+          {
+            title: 'Page Calc Book',
+            format: 'paperback',
+            current_page: 50,
+            total_pages: 200,
+          },
+          {
+            title: 'Kindle Override Book',
+            format: 'kindle',
+            location: 'Kindle',
+            current_page: 50,
+            total_pages: 200,
+            percent: 62.5,
+          },
+        ],
+      },
+    });
+    assert.equal(addRes.isError, undefined, addRes.content[0].text);
+    const addJson = JSON.parse(addRes.content[0].text);
+    assert.equal(addJson.books[0].percent, 25);
+    assert.equal(addJson.books[0].last_read_at, getTorontoToday());
+    assert.equal(addJson.books[1].percent, 62.5);
+
+    // 2. update_book by title_query recomputes percent and auto-stamps last_read_at
+    const updRes = await client.callTool({
+      name: 'update_book',
+      arguments: {
+        title_query: 'Designing Data-Intensive',
+        current_page: 300,
+        current_chapter: 'Ch 7',
+        last_summary: 'Finished transactions chapter.',
+      },
+    });
+    assert.equal(updRes.isError, undefined, updRes.content[0].text);
+    const updJson = JSON.parse(updRes.content[0].text);
+    assert.equal(updJson.book.percent, 50);
+    assert.equal(updJson.book.current_chapter, 'Ch 7');
+    assert.equal(updJson.book.last_read_at, getTorontoToday());
+
+    // 3. update_book missing identifier returns clean error
+    const missingIdRes = await client.callTool({
+      name: 'update_book',
+      arguments: { decision: 'donate' },
+    });
+    assert.equal(missingIdRes.isError, true);
+
+    // 4. list_books filters by decision, format, location, and query (last_summary)
+    const byDecision = await client.callTool({
+      name: 'list_books',
+      arguments: { decision: 'donate', format: 'hardcover', location: 'bedroom' },
+    });
+    const decJson = JSON.parse(byDecision.content[0].text);
+    assert.equal(decJson.total_matching, 1);
+    assert.equal(decJson.books[0].id, 'bk-002');
+
+    const bySummaryQuery = await client.callTool({
+      name: 'list_books',
+      arguments: { query: 'Wild yeast' },
+    });
+    const sumJson = JSON.parse(bySummaryQuery.content[0].text);
+    assert.equal(sumJson.total_matching, 1);
+    assert.equal(sumJson.books[0].id, 'bk-002');
   } finally {
     await client.close();
     await server.close();

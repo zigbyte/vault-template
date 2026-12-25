@@ -10,6 +10,7 @@ import { getCredentials } from './auth-handler.mjs';
 import { getPublicOrigin, handleOAuthRoutes, verifyMcpBearerToken } from './mcp-oauth.mjs';
 import {
   addDaysToYyyyMmDd,
+  appendBooks,
   appendCareEntries,
   appendGymEquipment,
   appendItems,
@@ -20,7 +21,9 @@ import {
   appendRecipe,
   appendSubscriptions,
   batchUpdateItems,
+  computeBookPercent,
   computePurchaseDerivedDates,
+  getAllBooks,
   getAllCareEntries,
   getAllGymEquipment,
   getAllItems,
@@ -34,6 +37,7 @@ import {
   getItemsAndRecipes,
   getTorontoIsoNow,
   getTorontoToday,
+  updateBookRow,
   updateCareEntryRow,
   updateGymEquipmentRow,
   updateItemRow,
@@ -92,6 +96,17 @@ const CARE_TYPE_ENUM = z.enum(['temperature', 'medication', 'symptom', 'fluids',
 const CARE_STATUS_ENUM = z.enum(['active', 'archived']);
 const JOURNAL_KIND_ENUM = z.enum(['journal', 'reading', 'learning', 'idea']);
 const JOURNAL_STATUS_ENUM = z.enum(['active', 'archived']);
+const BOOK_FORMAT_ENUM = z.enum([
+  'hardcover',
+  'paperback',
+  'epub',
+  'kindle',
+  'audiobook',
+  'pdf',
+  'other',
+]);
+const BOOK_STATUS_ENUM = z.enum(['unread', 'reading', 'paused', 'finished', 'dnf']);
+const BOOK_DECISION_ENUM = z.enum(['keep', 'review', 'donate', 'sell', 'discard', 'gifted']);
 const LAST4_SCHEMA = z
   .string()
   .trim()
@@ -336,7 +351,7 @@ export function computeDoseStatus(
 export function createVaultServer() {
   const server = new McpServer({
     name: 'vault',
-    version: '0.5.0',
+    version: '0.6.0',
   });
 
   // 1. add_items
@@ -2656,6 +2671,258 @@ export function createVaultServer() {
         total_matching: filtered.length,
         returned: Math.min(filtered.length, limit),
         journal_entries: filtered.slice(0, limit),
+      });
+    }
+  );
+
+  // 34. add_books
+  server.registerTool(
+    'add_books',
+    {
+      description:
+        'Batch-add up to 50 books (physical or digital) to the books worksheet with format, location, reading status, keep/cull decision, page progress, and last_summary.',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+      inputSchema: {
+        items: z
+          .array(
+            z.object({
+              title: z.string().trim().min(1).max(300),
+              author: z.string().trim().max(200).optional(),
+              format: BOOK_FORMAT_ENUM.default('other'),
+              location: z.string().trim().max(200).optional(),
+              status: BOOK_STATUS_ENUM.default('unread'),
+              decision: BOOK_DECISION_ENUM.default('keep'),
+              current_page: z.number().int().min(0).max(50000).optional(),
+              total_pages: z.number().int().min(0).max(50000).optional(),
+              percent: z.number().min(0).max(100).optional(),
+              current_chapter: z.string().trim().max(100).optional(),
+              last_read_at: DATE_YYYY_MM_DD.optional(),
+              last_summary: z.string().trim().max(1000).optional(),
+              rating: z.number().int().min(1).max(5).optional(),
+              tags: z.string().trim().max(300).optional(),
+              notes: z.string().trim().max(1000).optional(),
+            })
+          )
+          .min(1)
+          .max(50),
+      },
+    },
+    async ({ items }) => {
+      const nowIso = new Date().toISOString();
+      const todayToronto = getTorontoToday();
+      const newRows = items.map((input) => {
+        const hasProgressOrSummary =
+          input.current_page !== undefined ||
+          input.percent !== undefined ||
+          input.current_chapter !== undefined ||
+          input.last_summary !== undefined;
+        const pct = computeBookPercent({
+          current_page: input.current_page,
+          total_pages: input.total_pages,
+          percent: input.percent,
+        });
+        return {
+          id: crypto.randomUUID().slice(0, 12),
+          title: input.title,
+          author: input.author || '',
+          format: input.format,
+          location: input.location || '',
+          status: input.status,
+          decision: input.decision,
+          current_page: input.current_page ?? null,
+          total_pages: input.total_pages ?? null,
+          percent: pct,
+          current_chapter: input.current_chapter || '',
+          last_read_at: input.last_read_at || (hasProgressOrSummary ? todayToronto : ''),
+          last_summary: input.last_summary || '',
+          rating: input.rating ?? null,
+          tags: input.tags || '',
+          notes: input.notes || '',
+          added_at: nowIso,
+          updated_at: nowIso,
+        };
+      });
+      await appendBooks(newRows);
+      return textResult({ added_count: newRows.length, books: newRows });
+    }
+  );
+
+  // 35. update_book
+  server.registerTool(
+    'update_book',
+    {
+      description:
+        'Update a book by id or title_query (progress, chapter, last_summary, status, decision, location, rating, tags, notes). Auto-computes percent and auto-stamps last_read_at (America/Toronto) when progress or last_summary is updated.',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+      inputSchema: {
+        id: z.string().trim().min(1).optional(),
+        title_query: z.string().trim().min(1).max(300).optional(),
+        title: z.string().trim().min(1).max(300).optional(),
+        author: z.string().trim().max(200).optional(),
+        format: BOOK_FORMAT_ENUM.optional(),
+        location: z.string().trim().max(200).optional(),
+        status: BOOK_STATUS_ENUM.optional(),
+        decision: BOOK_DECISION_ENUM.optional(),
+        current_page: z.number().int().min(0).max(50000).optional(),
+        total_pages: z.number().int().min(0).max(50000).optional(),
+        percent: z.number().min(0).max(100).optional(),
+        current_chapter: z.string().trim().max(100).optional(),
+        last_read_at: DATE_YYYY_MM_DD.optional(),
+        last_summary: z.string().trim().max(1000).optional(),
+        rating: z.number().int().min(1).max(5).nullable().optional(),
+        tags: z.string().trim().max(300).optional(),
+        notes: z.string().trim().max(1000).optional(),
+      },
+    },
+    async ({ id, title_query, ...patch }) => {
+      if (!id && !title_query) {
+        return textResult({ error: 'Provide either id or title_query.' }, true);
+      }
+      const hasPatch = Object.values(patch).some((v) => v !== undefined);
+      if (!hasPatch) {
+        return textResult({ error: 'Provide at least one field to update.' }, true);
+      }
+
+      const all = await getAllBooks();
+      let target = null;
+      if (id) {
+        target = all.find((b) => b.id === id);
+        if (!target) return textResult({ error: `No book found with id "${id}".` }, true);
+      } else {
+        const q = title_query.trim().toLowerCase();
+        const matches = all.filter((b) => b.title.toLowerCase().includes(q));
+        if (matches.length === 0) {
+          return textResult({ error: `No book found matching "${title_query}".` }, true);
+        }
+        if (matches.length > 1) {
+          const exact = matches.filter((m) => m.title.toLowerCase() === q);
+          if (exact.length === 1) target = exact[0];
+          else {
+            return textResult(
+              {
+                error: `Multiple books match "${title_query}". Specify the exact id.`,
+                matches: matches.slice(0, 10).map((m) => ({
+                  id: m.id,
+                  title: m.title,
+                  author: m.author,
+                  format: m.format,
+                  status: m.status,
+                })),
+              },
+              true
+            );
+          }
+        } else {
+          target = matches[0];
+        }
+      }
+
+      const nextCurrentPage =
+        patch.current_page !== undefined ? patch.current_page : target.current_page;
+      const nextTotalPages =
+        patch.total_pages !== undefined ? patch.total_pages : target.total_pages;
+
+      let nextPercent = target.percent;
+      if (patch.percent !== undefined) {
+        nextPercent = computeBookPercent({ percent: patch.percent });
+      } else if (patch.current_page !== undefined || patch.total_pages !== undefined) {
+        const computed = computeBookPercent({
+          current_page: nextCurrentPage,
+          total_pages: nextTotalPages,
+        });
+        if (computed !== null) nextPercent = computed;
+      }
+
+      const progressOrSummaryUpdated =
+        patch.current_page !== undefined ||
+        patch.total_pages !== undefined ||
+        patch.percent !== undefined ||
+        patch.current_chapter !== undefined ||
+        patch.last_summary !== undefined;
+
+      const nextLastReadAt =
+        patch.last_read_at !== undefined
+          ? patch.last_read_at
+          : progressOrSummaryUpdated
+            ? getTorontoToday()
+            : target.last_read_at;
+
+      const updated = {
+        ...target,
+        ...(patch.title !== undefined ? { title: patch.title } : {}),
+        ...(patch.author !== undefined ? { author: patch.author } : {}),
+        ...(patch.format !== undefined ? { format: patch.format } : {}),
+        ...(patch.location !== undefined ? { location: patch.location } : {}),
+        ...(patch.status !== undefined ? { status: patch.status } : {}),
+        ...(patch.decision !== undefined ? { decision: patch.decision } : {}),
+        current_page: nextCurrentPage,
+        total_pages: nextTotalPages,
+        percent: nextPercent,
+        ...(patch.current_chapter !== undefined ? { current_chapter: patch.current_chapter } : {}),
+        last_read_at: nextLastReadAt,
+        ...(patch.last_summary !== undefined ? { last_summary: patch.last_summary } : {}),
+        ...(patch.rating !== undefined ? { rating: patch.rating } : {}),
+        ...(patch.tags !== undefined ? { tags: patch.tags } : {}),
+        ...(patch.notes !== undefined ? { notes: patch.notes } : {}),
+        updated_at: new Date().toISOString(),
+      };
+      await updateBookRow(target.rowNumber, target.id, updated);
+      return textResult({ updated: true, book: updated });
+    }
+  );
+
+  // 36. list_books
+  server.registerTool(
+    'list_books',
+    {
+      description:
+        'List books from the books worksheet filtered by status, decision, format, location, tag, or keyword query (searches title/author/tags/notes/last_summary).',
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+      inputSchema: {
+        status: BOOK_STATUS_ENUM.optional(),
+        decision: BOOK_DECISION_ENUM.optional(),
+        format: BOOK_FORMAT_ENUM.optional(),
+        location: z.string().trim().min(1).max(200).optional(),
+        tag: z.string().trim().min(1).max(100).optional(),
+        query: z.string().trim().min(1).max(200).optional(),
+        limit: z.number().int().positive().max(200).default(100),
+      },
+    },
+    async ({ status, decision, format, location, tag, query, limit }) => {
+      const all = await getAllBooks();
+      const locFilter = location ? location.trim().toLowerCase() : null;
+      const tagFilter = tag ? tag.trim().toLowerCase() : null;
+      const q = query ? query.trim().toLowerCase() : null;
+
+      const filtered = all.filter((b) => {
+        if (status && b.status !== status) return false;
+        if (decision && b.decision !== decision) return false;
+        if (format && b.format !== format) return false;
+        if (locFilter && !b.location.toLowerCase().includes(locFilter)) return false;
+        if (tagFilter && !b.tags.toLowerCase().includes(tagFilter)) return false;
+        if (q) {
+          const hay = `${b.title} ${b.author} ${b.tags} ${b.notes} ${b.last_summary}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      const byStatus = {};
+      const byDecision = {};
+      const byFormat = {};
+      for (const b of filtered) {
+        byStatus[b.status] = (byStatus[b.status] || 0) + 1;
+        byDecision[b.decision] = (byDecision[b.decision] || 0) + 1;
+        byFormat[b.format] = (byFormat[b.format] || 0) + 1;
+      }
+
+      return textResult({
+        total_matching: filtered.length,
+        returned: Math.min(filtered.length, limit),
+        by_status: byStatus,
+        by_decision: byDecision,
+        by_format: byFormat,
+        books: filtered.slice(0, limit),
       });
     }
   );
