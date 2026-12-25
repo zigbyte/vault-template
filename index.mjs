@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -257,7 +259,7 @@ function resolveTargetItem(all, { id, name_query, includeInactive = false }) {
   return { target: matches[0] };
 }
 
-function createVaultServer() {
+export function createVaultServer() {
   const server = new McpServer({
     name: 'vault',
     version: '0.4.0',
@@ -450,32 +452,25 @@ function createVaultServer() {
       description:
         'Consume (subtract) quantity, update details, move between fridge/freezer/pantry, or mark an active item consumed/discarded.',
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
-      inputSchema: z
-        .object({
-          id: z.string().trim().min(1).optional().describe('Item ID (preferred if known)'),
-          name_query: z
-            .string()
-            .trim()
-            .min(1)
-            .max(200)
-            .optional()
-            .describe('Case-insensitive name match if ID is not provided'),
-          consume_quantity: z.number().finite().positive().max(100_000).optional(),
-          new_quantity: z.number().finite().nonnegative().max(100_000).optional(),
-          storage_location: LOCATION_ENUM.optional(),
-          expires_at: z.union([DATE_YYYY_MM_DD, z.literal('')]).optional(),
-          nutrition_notes: z.string().max(500).optional(),
-          total_cost: z.number().finite().nonnegative().max(100_000).optional(),
-          store: z.string().trim().max(100).optional(),
-          status: STATUS_ENUM.optional(),
-          note: z.string().max(300).optional(),
-        })
-        .refine((v) => Boolean(v.id || v.name_query), {
-          message: 'Provide either id or name_query.',
-        })
-        .refine((v) => !(v.consume_quantity !== undefined && v.new_quantity !== undefined), {
-          message: 'Provide either consume_quantity or new_quantity, not both.',
-        }),
+      inputSchema: {
+        id: z.string().trim().min(1).optional().describe('Item ID (preferred if known)'),
+        name_query: z
+          .string()
+          .trim()
+          .min(1)
+          .max(200)
+          .optional()
+          .describe('Case-insensitive name match if ID is not provided'),
+        consume_quantity: z.number().finite().positive().max(100_000).optional(),
+        new_quantity: z.number().finite().nonnegative().max(100_000).optional(),
+        storage_location: LOCATION_ENUM.optional(),
+        expires_at: z.union([DATE_YYYY_MM_DD, z.literal('')]).optional(),
+        nutrition_notes: z.string().max(500).optional(),
+        total_cost: z.number().finite().nonnegative().max(100_000).optional(),
+        store: z.string().trim().max(100).optional(),
+        status: STATUS_ENUM.optional(),
+        note: z.string().max(300).optional(),
+      },
     },
     async ({
       id,
@@ -490,6 +485,12 @@ function createVaultServer() {
       status,
       note,
     }) => {
+      if (!id && !name_query) {
+        return textResult({ error: 'Provide either id or name_query.' }, true);
+      }
+      if (consume_quantity !== undefined && new_quantity !== undefined) {
+        return textResult({ error: 'Provide either consume_quantity or new_quantity, not both.' }, true);
+      }
       const all = await getAllItems();
       const resolved = resolveTargetItem(all, { id, name_query });
       if (resolved.error) {
@@ -896,23 +897,22 @@ function createVaultServer() {
       description:
         'Log a tested recipe and the user rating/opinion to the recipes worksheet, or update an existing recipe in place. Check list_recipes first if unsure of exact recipe name.',
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
-      inputSchema: z
-        .object({
-          id: z.string().trim().min(1).optional().describe('Recipe ID (preferred if updating)'),
-          name: z.string().trim().min(1).max(200).optional().describe('Recipe name'),
-          increment_times_made: z
-            .boolean()
-            .default(false)
-            .describe(
-              'Set true only when logging another cook of an existing recipe; defaults to false for rating/opinion edits.'
-            ),
-          ...RECIPE_INPUT_SHAPE,
-        })
-        .refine((v) => Boolean(v.id || v.name), {
-          message: 'Provide either id or name.',
-        }),
+      inputSchema: {
+        id: z.string().trim().min(1).optional().describe('Recipe ID (preferred if updating)'),
+        name: z.string().trim().min(1).max(200).optional().describe('Recipe name'),
+        increment_times_made: z
+          .boolean()
+          .default(false)
+          .describe(
+            'Set true only when logging another cook of an existing recipe; defaults to false for rating/opinion edits.'
+          ),
+        ...RECIPE_INPUT_SHAPE,
+      },
     },
     async (input) => {
+      if (!input.id && !input.name) {
+        return textResult({ error: 'Provide either id or name.' }, true);
+      }
       const result = await upsertRecipe(input, { defaultIncrementTimesMade: false });
       if (result.error) {
         return textResult(result, true);
@@ -1387,22 +1387,18 @@ function createVaultServer() {
       description:
         'Update gym equipment specs, location, quantity, attachments/notes, or status (active | maintenance | retired).',
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
-      inputSchema: z
-        .object({
-          id: z.string().trim().min(1).optional().describe('Equipment ID (preferred if known)'),
-          name_query: z.string().trim().min(1).max(200).optional(),
-          name: z.string().trim().min(1).max(200).optional(),
-          category: GYM_CATEGORY_ENUM.optional(),
-          location: z.string().trim().min(1).max(60).optional(),
-          quantity: z.number().int().positive().max(1000).optional(),
-          weight_or_resistance: z.string().trim().max(200).optional(),
-          increments: z.string().trim().max(100).optional(),
-          attachments_or_notes: z.string().trim().max(500).optional(),
-          status: GYM_STATUS_ENUM.optional(),
-        })
-        .refine((v) => Boolean(v.id || v.name_query), {
-          message: 'Provide either id or name_query.',
-        }),
+      inputSchema: {
+        id: z.string().trim().min(1).optional().describe('Equipment ID (preferred if known)'),
+        name_query: z.string().trim().min(1).max(200).optional(),
+        name: z.string().trim().min(1).max(200).optional(),
+        category: GYM_CATEGORY_ENUM.optional(),
+        location: z.string().trim().min(1).max(60).optional(),
+        quantity: z.number().int().positive().max(1000).optional(),
+        weight_or_resistance: z.string().trim().max(200).optional(),
+        increments: z.string().trim().max(100).optional(),
+        attachments_or_notes: z.string().trim().max(500).optional(),
+        status: GYM_STATUS_ENUM.optional(),
+      },
     },
     async ({
       id,
@@ -1416,6 +1412,9 @@ function createVaultServer() {
       attachments_or_notes,
       status,
     }) => {
+      if (!id && !name_query) {
+        return textResult({ error: 'Provide either id or name_query.' }, true);
+      }
       const all = await getAllGymEquipment();
       let target = null;
       if (id) {
@@ -1580,26 +1579,25 @@ function createVaultServer() {
       description:
         'Update kitchen tool details, location, care_notes, or status (active | maintenance | retired). No hard deletes.',
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
-      inputSchema: z
-        .object({
-          id: z.string().trim().min(1).optional(),
-          name_query: z.string().trim().min(1).max(200).optional(),
-          name: z.string().trim().min(1).max(200).optional(),
-          category: KITCHEN_CATEGORY_ENUM.optional(),
-          brand: z.string().trim().max(100).optional(),
-          model: z.string().trim().max(100).optional(),
-          size_or_capacity: z.string().trim().max(100).optional(),
-          material: z.string().trim().max(100).optional(),
-          quantity: z.number().int().positive().max(1000).optional(),
-          location: z.string().trim().min(1).max(60).optional(),
-          care_notes: z.string().trim().max(500).optional(),
-          status: KITCHEN_STATUS_ENUM.optional(),
-        })
-        .refine((v) => Boolean(v.id || v.name_query), {
-          message: 'Provide either id or name_query.',
-        }),
+      inputSchema: {
+        id: z.string().trim().min(1).optional(),
+        name_query: z.string().trim().min(1).max(200).optional(),
+        name: z.string().trim().min(1).max(200).optional(),
+        category: KITCHEN_CATEGORY_ENUM.optional(),
+        brand: z.string().trim().max(100).optional(),
+        model: z.string().trim().max(100).optional(),
+        size_or_capacity: z.string().trim().max(100).optional(),
+        material: z.string().trim().max(100).optional(),
+        quantity: z.number().int().positive().max(1000).optional(),
+        location: z.string().trim().min(1).max(60).optional(),
+        care_notes: z.string().trim().max(500).optional(),
+        status: KITCHEN_STATUS_ENUM.optional(),
+      },
     },
     async ({ id, name_query, ...patch }) => {
+      if (!id && !name_query) {
+        return textResult({ error: 'Provide either id or name_query.' }, true);
+      }
       const all = await getAllKitchenTools();
       let target = null;
       if (id) {
@@ -1716,7 +1714,7 @@ function createVaultServer() {
               order_number: z.string().trim().max(100).optional(),
               order_date: DATE_YYYY_MM_DD.optional().describe('Defaults to today in America/Toronto'),
               total: z.number().finite().nonnegative().max(1_000_000).optional(),
-              currency: z.string().trim().min(3).max(5).default('CAD'),
+              currency: z.string().trim().min(3).max(5).optional(),
               payment_last4: LAST4_SCHEMA,
               status: PURCHASE_STATUS_ENUM.default('ordered'),
               carrier: z.string().trim().max(60).optional(),
@@ -1752,7 +1750,7 @@ function createVaultServer() {
           order_number: input.order_number || '',
           order_date: orderDate,
           total: input.total !== undefined ? input.total : null,
-          currency: input.currency.toUpperCase(),
+          currency: input.currency ? input.currency.toUpperCase() : '',
           payment_last4: input.payment_last4 || '',
           status: input.status,
           carrier: input.carrier || '',
@@ -1781,32 +1779,31 @@ function createVaultServer() {
       description:
         'Update a purchase (status, delivery date, tracking, return/warranty windows, credits_note, linked_id). Automatically recomputes return_by and warranty_until.',
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
-      inputSchema: z
-        .object({
-          id: z.string().trim().min(1).optional(),
-          order_number: z.string().trim().min(1).max(100).optional(),
-          item_query: z.string().trim().min(1).max(200).optional(),
-          item: z.string().trim().min(1).max(200).optional(),
-          store: z.string().trim().max(100).optional(),
-          order_date: DATE_YYYY_MM_DD.optional(),
-          total: z.number().finite().nonnegative().max(1_000_000).optional(),
-          currency: z.string().trim().min(3).max(5).optional(),
-          payment_last4: LAST4_SCHEMA,
-          status: PURCHASE_STATUS_ENUM.optional(),
-          carrier: z.string().trim().max(60).optional(),
-          tracking_number: z.string().trim().max(120).optional(),
-          delivered_date: z.union([DATE_YYYY_MM_DD, z.literal('')]).optional(),
-          return_window_days: z.number().int().nonnegative().max(3650).optional(),
-          warranty_months: z.number().int().nonnegative().max(600).optional(),
-          credits_note: z.string().trim().max(300).optional(),
-          linked_id: z.string().trim().max(60).optional(),
-          notes: z.string().trim().max(500).optional(),
-        })
-        .refine((v) => Boolean(v.id || v.order_number || v.item_query), {
-          message: 'Provide id, order_number, or item_query.',
-        }),
+      inputSchema: {
+        id: z.string().trim().min(1).optional(),
+        order_number: z.string().trim().min(1).max(100).optional(),
+        item_query: z.string().trim().min(1).max(200).optional(),
+        item: z.string().trim().min(1).max(200).optional(),
+        store: z.string().trim().max(100).optional(),
+        order_date: DATE_YYYY_MM_DD.optional(),
+        total: z.number().finite().nonnegative().max(1_000_000).optional(),
+        currency: z.string().trim().min(3).max(5).optional(),
+        payment_last4: LAST4_SCHEMA,
+        status: PURCHASE_STATUS_ENUM.optional(),
+        carrier: z.string().trim().max(60).optional(),
+        tracking_number: z.string().trim().max(120).optional(),
+        delivered_date: z.union([DATE_YYYY_MM_DD, z.literal('')]).optional(),
+        return_window_days: z.number().int().nonnegative().max(3650).optional(),
+        warranty_months: z.number().int().nonnegative().max(600).optional(),
+        credits_note: z.string().trim().max(300).optional(),
+        linked_id: z.string().trim().max(60).optional(),
+        notes: z.string().trim().max(500).optional(),
+      },
     },
     async ({ id, order_number, item_query, ...patch }) => {
+      if (!id && !order_number && !item_query) {
+        return textResult({ error: 'Provide id, order_number, or item_query.' }, true);
+      }
       const all = await getAllPurchases();
       let target = null;
       if (id) {
@@ -2009,7 +2006,7 @@ function createVaultServer() {
               service: z.string().trim().min(1).max(200),
               plan: z.string().trim().max(100).optional(),
               price: z.number().finite().nonnegative().max(100_000),
-              currency: z.string().trim().min(3).max(5).default('CAD'),
+              currency: z.string().trim().min(3).max(5).optional(),
               billing_cycle: SUB_BILLING_ENUM.default('monthly'),
               next_renewal: DATE_YYYY_MM_DD.optional(),
               auto_renew: z.boolean().default(true),
@@ -2031,7 +2028,7 @@ function createVaultServer() {
         service: input.service,
         plan: input.plan || '',
         price: input.price,
-        currency: input.currency.toUpperCase(),
+        currency: input.currency ? input.currency.toUpperCase() : '',
         billing_cycle: input.billing_cycle,
         next_renewal: input.next_renewal || '',
         auto_renew: input.auto_renew,
@@ -2055,28 +2052,27 @@ function createVaultServer() {
       description:
         'Update a subscription (price, next_renewal, auto_renew, status, decision, notes). No hard deletes.',
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
-      inputSchema: z
-        .object({
-          id: z.string().trim().min(1).optional(),
-          service_query: z.string().trim().min(1).max(200).optional(),
-          service: z.string().trim().min(1).max(200).optional(),
-          plan: z.string().trim().max(100).optional(),
-          price: z.number().finite().nonnegative().max(100_000).optional(),
-          currency: z.string().trim().min(3).max(5).optional(),
-          billing_cycle: SUB_BILLING_ENUM.optional(),
-          next_renewal: z.union([DATE_YYYY_MM_DD, z.literal('')]).optional(),
-          auto_renew: z.boolean().optional(),
-          payment_last4: LAST4_SCHEMA,
-          cancel_url: z.string().trim().max(300).optional(),
-          status: SUB_STATUS_ENUM.optional(),
-          decision: SUB_DECISION_ENUM.optional(),
-          notes: z.string().trim().max(500).optional(),
-        })
-        .refine((v) => Boolean(v.id || v.service_query), {
-          message: 'Provide either id or service_query.',
-        }),
+      inputSchema: {
+        id: z.string().trim().min(1).optional(),
+        service_query: z.string().trim().min(1).max(200).optional(),
+        service: z.string().trim().min(1).max(200).optional(),
+        plan: z.string().trim().max(100).optional(),
+        price: z.number().finite().nonnegative().max(100_000).optional(),
+        currency: z.string().trim().min(3).max(5).optional(),
+        billing_cycle: SUB_BILLING_ENUM.optional(),
+        next_renewal: z.union([DATE_YYYY_MM_DD, z.literal('')]).optional(),
+        auto_renew: z.boolean().optional(),
+        payment_last4: LAST4_SCHEMA,
+        cancel_url: z.string().trim().max(300).optional(),
+        status: SUB_STATUS_ENUM.optional(),
+        decision: SUB_DECISION_ENUM.optional(),
+        notes: z.string().trim().max(500).optional(),
+      },
     },
     async ({ id, service_query, ...patch }) => {
+      if (!id && !service_query) {
+        return textResult({ error: 'Provide either id or service_query.' }, true);
+      }
       const all = await getAllSubscriptions();
       let target = null;
       if (id) {
@@ -2184,7 +2180,7 @@ function createVaultServer() {
       for (const s of all) {
         const isLive = s.status === 'active' || s.status === 'trial';
         if (isLive) {
-          const cur = s.currency || 'CAD';
+          const cur = s.currency || 'UNKNOWN';
           if (!totalsByCurrency[cur]) {
             totalsByCurrency[cur] = { monthly_equivalent: 0, yearly_equivalent: 0, active_count: 0 };
           }
@@ -2215,7 +2211,7 @@ function createVaultServer() {
             service: s.service,
             plan: s.plan,
             price: s.price,
-            currency: s.currency,
+            currency: s.currency || 'UNKNOWN',
             billing_cycle: s.billing_cycle,
             decision: s.decision,
             cancel_url: s.cancel_url || undefined,
@@ -2251,8 +2247,13 @@ function timingSafeBearerMatch(authHeader, expectedToken) {
   return crypto.timingSafeEqual(a, b);
 }
 
-const rawPort = process.env.PORT;
-if (rawPort !== undefined && rawPort !== '') {
+const isMain =
+  Boolean(process.argv[1]) &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isMain) {
+  const rawPort = process.env.PORT;
+  if (rawPort !== undefined && rawPort !== '') {
   const port = Number(rawPort);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     console.error(`[vault] Invalid PORT="${rawPort}". Must be an integer 1..65535.`);
@@ -2350,8 +2351,9 @@ if (rawPort !== undefined && rawPort !== '') {
   httpServer.listen(port, '0.0.0.0', () => {
     console.log(`[vault] HTTP MCP server listening on port ${port} (/mcp)`);
   });
-} else {
-  const server = createVaultServer();
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
+  } else {
+    const server = createVaultServer();
+    const transport = new StdioServerTransport();
+    await server.connect(transport);
+  }
 }
