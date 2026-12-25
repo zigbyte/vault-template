@@ -8,13 +8,16 @@ Designed so an AI assistant can track what ingredients and frozen meals you have
 
 ## How It Works
 
-* **Cloud Database (Google Sheets):** Stores data in six tabs of a private Google Sheet via the **Google Sheets API v4**:
+* **Cloud Database (Google Sheets):** Stores data in nine tabs of a private Google Sheet via the **Google Sheets API v4**:
   * `items` (`id`, `name`, `category`, `storage_location`, `quantity`, `unit`, `expires_at`, `nutrition_notes`, `added_at`, `updated_at`, `status`, `total_cost`, `store`)
   * `inventory_log` (`id`, `item_id`, `item_name`, `action`, `delta_quantity`, `timestamp`, `note`) — append-only 12+ month audit trail.
   * `recipes` (`id`, `name`, `rating`, `would_make_again`, `tags`, `key_ingredients`, `nutrition_notes`, `opinion_notes`, `times_made`, `last_made_at`, `created_at`, `updated_at`) — tested recipes with user ratings and opinions (upserted in place).
   * `receipts` (`id`, `date`, `store`, `total_paid`, `category`, `note`) — low-friction trip-level grocery/food spend log.
   * `budgets` (`id`, `period`, `category`, `cap_amount`, `updated_at`) — weekly/monthly spending caps.
   * `gym_equipment` (`id`, `name`, `category`, `location`, `quantity`, `weight_or_resistance`, `increments`, `attachments_or_notes`, `status`, `added_at`, `updated_at`) — home/commercial gym equipment inventory for workout generation.
+  * `kitchen_tools` (`id`, `name`, `category`, `brand`, `model`, `size_or_capacity`, `material`, `quantity`, `location`, `care_notes`, `status`, `added_at`, `updated_at`) — cookware, appliances, knives, and storage tools.
+  * `purchases` (`id`, `item`, `store`, `order_number`, `order_date`, `total`, `currency`, `payment_last4`, `status`, `carrier`, `tracking_number`, `delivered_date`, `return_window_days`, `return_by`, `warranty_months`, `warranty_until`, `credits_note`, `linked_id`, `notes`, `added_at`, `updated_at`) — durable orders, tracking, return windows, and warranties.
+  * `subscriptions` (`id`, `service`, `plan`, `price`, `currency`, `billing_cycle`, `next_renewal`, `auto_renew`, `payment_last4`, `cancel_url`, `status`, `decision`, `notes`, `added_at`, `updated_at`) — recurring subscriptions and renewal tracking.
 * **Authentication (Service Account + MCP OAuth 2.1):**
   * **Cloud Run $\rightarrow$ Google Sheets:** A Google Cloud **Service Account** (`GOOGLE_SERVICE_ACCOUNT_JSON`) signs short-lived RS256 JWTs using Node's built-in `node:crypto`—no browser login and **no 7-day OAuth Testing expiration**.
   * **Gemini / Remote Clients $\rightarrow$ Cloud Run:** Built-in **MCP OAuth 2.1** (`RFC 9728`, `RFC 8414`, `RFC 7591` Dynamic Client Registration + PKCE) gated by your `MCP_AUTH_TOKEN` passcode.
@@ -38,6 +41,17 @@ Designed so an AI assistant can track what ingredients and frozen meals you have
 13. `add_gym_equipment` — Batch-add gym or home workout equipment (weights, increments, bench angles, cable attachments, location).
 14. `update_gym_equipment` — Update equipment specs, location, or `status` (`active` | `maintenance` | `retired`).
 15. `list_gym_equipment` — Filter gym equipment by `location`, `category`, `status`, or keyword (also surfaces `maintenance_items` so broken gear is excluded).
+16. `add_kitchen_tools` — Batch-add cookware, appliances, knives, thermometers, or storage tools.
+17. `update_kitchen_tool` — Update kitchen tool specs, `care_notes`, `location`, or `status` (`active` | `maintenance` | `retired`).
+18. `list_kitchen_tools` — Filter kitchen tools by `location`, `category`, `status`, or keyword.
+19. `add_purchases` — Batch-add durable/non-grocery orders (auto-computes `return_by` and `warranty_until` from `delivered_date`, else `order_date`; card `last4` only).
+20. `update_purchase` — Update order status, delivery date, tracking, return/warranty windows, or `credits_note` (recomputes `return_by` and `warranty_until`).
+21. `list_purchases` — Filter purchases by `status`, `store`, or keyword.
+22. `get_purchase_alerts` — Surface closing return windows, ending warranties, `credits_note` dates, and orders not delivered after 21 days (`America/Toronto`).
+23. `add_subscriptions` — Batch-add recurring subscriptions/memberships (card `last4` only).
+24. `update_subscription` — Update subscription price, `next_renewal`, `auto_renew`, `status`, or `decision` (`keep` | `review` | `cancel`).
+25. `list_subscriptions` — Filter subscriptions by `status`, `decision`, `billing_cycle`, or keyword.
+26. `get_subscription_report` — Upcoming renewals (`days_ahead=30`), monthly + yearly totals per currency, and items flagged `review`/`cancel` (`America/Toronto`).
 
 ### What You Can Do (Sample Prompts)
 

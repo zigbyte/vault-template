@@ -78,6 +78,114 @@ export const GYM_EQUIPMENT_HEADERS = [
   'updated_at',
 ];
 
+export const KITCHEN_TOOLS_HEADERS = [
+  'id',
+  'name',
+  'category',
+  'brand',
+  'model',
+  'size_or_capacity',
+  'material',
+  'quantity',
+  'location',
+  'care_notes',
+  'status',
+  'added_at',
+  'updated_at',
+];
+
+export const PURCHASES_HEADERS = [
+  'id',
+  'item',
+  'store',
+  'order_number',
+  'order_date',
+  'total',
+  'currency',
+  'payment_last4',
+  'status',
+  'carrier',
+  'tracking_number',
+  'delivered_date',
+  'return_window_days',
+  'return_by',
+  'warranty_months',
+  'warranty_until',
+  'credits_note',
+  'linked_id',
+  'notes',
+  'added_at',
+  'updated_at',
+];
+
+export const SUBSCRIPTIONS_HEADERS = [
+  'id',
+  'service',
+  'plan',
+  'price',
+  'currency',
+  'billing_cycle',
+  'next_renewal',
+  'auto_renew',
+  'payment_last4',
+  'cancel_url',
+  'status',
+  'decision',
+  'notes',
+  'added_at',
+  'updated_at',
+];
+
+const TORONTO_TZ = 'America/Toronto';
+
+export function getTorontoToday(now = new Date()) {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: TORONTO_TZ,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(now);
+}
+
+export function addDaysToYyyyMmDd(dateStr, days) {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + days));
+  return dt.toISOString().slice(0, 10);
+}
+
+export function addMonthsClamped(dateStr, months) {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const totalMonths = y * 12 + (m - 1) + months;
+  const targetY = Math.floor(totalMonths / 12);
+  const targetM = ((totalMonths % 12) + 12) % 12;
+  const lastDayOfTargetMonth = new Date(Date.UTC(targetY, targetM + 1, 0)).getUTCDate();
+  const clampedD = Math.min(d, lastDayOfTargetMonth);
+  return new Date(Date.UTC(targetY, targetM, clampedD)).toISOString().slice(0, 10);
+}
+
+export function computePurchaseDerivedDates({
+  order_date,
+  delivered_date,
+  return_window_days,
+  warranty_months,
+}) {
+  const anchor = delivered_date || order_date || '';
+  const return_by =
+    anchor && Number.isFinite(Number(return_window_days)) && Number(return_window_days) > 0
+      ? addDaysToYyyyMmDd(anchor, Number(return_window_days))
+      : '';
+  const warranty_until =
+    anchor && Number.isFinite(Number(warranty_months)) && Number(warranty_months) > 0
+      ? addMonthsClamped(anchor, Number(warranty_months))
+      : '';
+  return { return_by, warranty_until };
+}
+
+export function resetInitCacheForTest() {
+  initializedSheetId = null;
+  initPromise = null;
+}
+
 let initializedSheetId = null;
 let initPromise = null;
 let writeQueue = Promise.resolve();
@@ -164,6 +272,9 @@ export async function getOrCreateSpreadsheetId() {
         { properties: { title: 'receipts' } },
         { properties: { title: 'budgets' } },
         { properties: { title: 'gym_equipment' } },
+        { properties: { title: 'kitchen_tools' } },
+        { properties: { title: 'purchases' } },
+        { properties: { title: 'subscriptions' } },
       ],
     }),
   });
@@ -212,6 +323,15 @@ export async function ensureInitialized() {
       if (!existingTitles.has('gym_equipment')) {
         requests.push({ addSheet: { properties: { title: 'gym_equipment' } } });
       }
+      if (!existingTitles.has('kitchen_tools')) {
+        requests.push({ addSheet: { properties: { title: 'kitchen_tools' } } });
+      }
+      if (!existingTitles.has('purchases')) {
+        requests.push({ addSheet: { properties: { title: 'purchases' } } });
+      }
+      if (!existingTitles.has('subscriptions')) {
+        requests.push({ addSheet: { properties: { title: 'subscriptions' } } });
+      }
       if (requests.length > 0) {
         await sheetsFetch(`${SHEETS_API}/${encodedId}:batchUpdate`, {
           method: 'POST',
@@ -220,7 +340,7 @@ export async function ensureInitialized() {
       }
 
       const headerBatch = await sheetsFetch(
-        `${SHEETS_API}/${encodedId}/values:batchGet?ranges=items!A1:M1&ranges=inventory_log!A1:G1&ranges=recipes!A1:L1&ranges=receipts!A1:F1&ranges=budgets!A1:E1&ranges=gym_equipment!A1:K1`
+        `${SHEETS_API}/${encodedId}/values:batchGet?ranges=items!A1:M1&ranges=inventory_log!A1:G1&ranges=recipes!A1:L1&ranges=receipts!A1:F1&ranges=budgets!A1:E1&ranges=gym_equipment!A1:K1&ranges=kitchen_tools!A1:M1&ranges=purchases!A1:U1&ranges=subscriptions!A1:O1`
       );
       const ranges = headerBatch.valueRanges || [];
       const itemsHeaderRow = ranges[0]?.values?.[0] || [];
@@ -229,6 +349,9 @@ export async function ensureInitialized() {
       const receiptsHeaderMissing = !ranges[3]?.values || ranges[3].values.length === 0;
       const budgetsHeaderMissing = !ranges[4]?.values || ranges[4].values.length === 0;
       const gymHeaderMissing = !ranges[5]?.values || ranges[5].values.length === 0;
+      const kitchenHeaderMissing = !ranges[6]?.values || ranges[6].values.length === 0;
+      const purchasesHeaderMissing = !ranges[7]?.values || ranges[7].values.length === 0;
+      const subscriptionsHeaderMissing = !ranges[8]?.values || ranges[8].values.length === 0;
 
       const headerUpdates = [];
       if (itemsHeaderRow.length === 0) {
@@ -254,6 +377,15 @@ export async function ensureInitialized() {
       }
       if (gymHeaderMissing) {
         headerUpdates.push({ range: 'gym_equipment!A1:K1', values: [GYM_EQUIPMENT_HEADERS] });
+      }
+      if (kitchenHeaderMissing) {
+        headerUpdates.push({ range: 'kitchen_tools!A1:M1', values: [KITCHEN_TOOLS_HEADERS] });
+      }
+      if (purchasesHeaderMissing) {
+        headerUpdates.push({ range: 'purchases!A1:U1', values: [PURCHASES_HEADERS] });
+      }
+      if (subscriptionsHeaderMissing) {
+        headerUpdates.push({ range: 'subscriptions!A1:O1', values: [SUBSCRIPTIONS_HEADERS] });
       }
       if (headerUpdates.length > 0) {
         await sheetsFetch(`${SHEETS_API}/${encodedId}/values:batchUpdate`, {
@@ -772,5 +904,288 @@ export async function updateGymEquipmentRow(rowNumber, expectedId, eq) {
         ],
       }),
     });
+  });
+}
+
+async function updateRowById({ tab, lastCol, rowNumber, expectedId, rowValues, label }) {
+  return withWriteLock(async () => {
+    const spreadsheetId = await ensureInitialized();
+    const encodedId = encodeURIComponent(spreadsheetId);
+    const check = await sheetsFetch(
+      `${SHEETS_API}/${encodedId}/values:batchGet?ranges=${encodeURIComponent(`${tab}!A${rowNumber}:A${rowNumber}`)}`
+    );
+    const actualId = String(check.valueRanges?.[0]?.values?.[0]?.[0] || '').trim();
+    if (expectedId && actualId !== expectedId) {
+      throw new Error(
+        `${label} row ${rowNumber} shifted or changed (expected ID "${expectedId}", found "${actualId}"). Please retry.`
+      );
+    }
+    await sheetsFetch(`${SHEETS_API}/${encodedId}/values:batchUpdate`, {
+      method: 'POST',
+      body: JSON.stringify({
+        valueInputOption: 'RAW',
+        data: [
+          {
+            range: `${tab}!A${rowNumber}:${lastCol}${rowNumber}`,
+            values: [rowValues],
+          },
+        ],
+      }),
+    });
+  });
+}
+
+function parseOptionalInt(raw) {
+  if (raw === '' || raw === null || raw === undefined) return null;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 0 ? n : null;
+}
+
+function parseBoolDefaultTrue(raw) {
+  if (raw === true || raw === false) return raw;
+  const s = String(raw ?? '').trim().toLowerCase();
+  if (s === 'false' || s === 'no' || s === '0') return false;
+  return true;
+}
+
+// --- kitchen_tools ---
+function rowToKitchenTool(row, rowNumber) {
+  return {
+    rowNumber,
+    id: String(row[0] || '').trim(),
+    name: String(row[1] || '').trim(),
+    category: String(row[2] || 'other').trim().toLowerCase(),
+    brand: String(row[3] || '').trim(),
+    model: String(row[4] || '').trim(),
+    size_or_capacity: String(row[5] || '').trim(),
+    material: String(row[6] || '').trim(),
+    quantity: parseQuantity(row[7]) || 1,
+    location: String(row[8] || 'kitchen').trim().toLowerCase(),
+    care_notes: String(row[9] || '').trim(),
+    status: String(row[10] || 'active').trim().toLowerCase(),
+    added_at: String(row[11] || '').trim(),
+    updated_at: String(row[12] || '').trim(),
+  };
+}
+
+function kitchenToolToRow(t) {
+  return [
+    t.id,
+    t.name,
+    t.category,
+    t.brand || '',
+    t.model || '',
+    t.size_or_capacity || '',
+    t.material || '',
+    Number.isFinite(Number(t.quantity)) && Number(t.quantity) > 0 ? Number(t.quantity) : 1,
+    t.location || 'kitchen',
+    t.care_notes || '',
+    t.status || 'active',
+    t.added_at,
+    t.updated_at,
+  ];
+}
+
+export async function getAllKitchenTools() {
+  const spreadsheetId = await ensureInitialized();
+  const encodedId = encodeURIComponent(spreadsheetId);
+  const data = await sheetsFetch(
+    `${SHEETS_API}/${encodedId}/values/kitchen_tools!A2:M?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING`
+  );
+  return (data.values || [])
+    .map((row, idx) => rowToKitchenTool(row, idx + 2))
+    .filter((t) => t.id || t.name);
+}
+
+export async function appendKitchenTools(list) {
+  return withWriteLock(async () => {
+    const spreadsheetId = await ensureInitialized();
+    const encodedId = encodeURIComponent(spreadsheetId);
+    await sheetsFetch(
+      `${SHEETS_API}/${encodedId}/values/kitchen_tools!A:M:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ values: list.map(kitchenToolToRow) }),
+      }
+    );
+  });
+}
+
+export async function updateKitchenToolRow(rowNumber, expectedId, tool) {
+  return updateRowById({
+    tab: 'kitchen_tools',
+    lastCol: 'M',
+    rowNumber,
+    expectedId,
+    rowValues: kitchenToolToRow(tool),
+    label: 'Kitchen tool',
+  });
+}
+
+// --- purchases ---
+function rowToPurchase(row, rowNumber) {
+  return {
+    rowNumber,
+    id: String(row[0] || '').trim(),
+    item: String(row[1] || '').trim(),
+    store: String(row[2] || '').trim(),
+    order_number: String(row[3] || '').trim(),
+    order_date: String(row[4] || '').trim(),
+    total: parseOptionalCost(row[5]),
+    currency: String(row[6] || 'CAD').trim().toUpperCase(),
+    payment_last4: String(row[7] || '').trim(),
+    status: String(row[8] || 'ordered').trim().toLowerCase(),
+    carrier: String(row[9] || '').trim(),
+    tracking_number: String(row[10] || '').trim(),
+    delivered_date: String(row[11] || '').trim(),
+    return_window_days: parseOptionalInt(row[12]),
+    return_by: String(row[13] || '').trim(),
+    warranty_months: parseOptionalInt(row[14]),
+    warranty_until: String(row[15] || '').trim(),
+    credits_note: String(row[16] || '').trim(),
+    linked_id: String(row[17] || '').trim(),
+    notes: String(row[18] || '').trim(),
+    added_at: String(row[19] || '').trim(),
+    updated_at: String(row[20] || '').trim(),
+  };
+}
+
+function purchaseToRow(p) {
+  return [
+    p.id,
+    p.item,
+    p.store || '',
+    p.order_number || '',
+    p.order_date || '',
+    p.total !== null && p.total !== undefined ? Number(p.total) : '',
+    p.currency || 'CAD',
+    p.payment_last4 || '',
+    p.status || 'ordered',
+    p.carrier || '',
+    p.tracking_number || '',
+    p.delivered_date || '',
+    p.return_window_days !== null && p.return_window_days !== undefined ? Number(p.return_window_days) : '',
+    p.return_by || '',
+    p.warranty_months !== null && p.warranty_months !== undefined ? Number(p.warranty_months) : '',
+    p.warranty_until || '',
+    p.credits_note || '',
+    p.linked_id || '',
+    p.notes || '',
+    p.added_at,
+    p.updated_at,
+  ];
+}
+
+export async function getAllPurchases() {
+  const spreadsheetId = await ensureInitialized();
+  const encodedId = encodeURIComponent(spreadsheetId);
+  const data = await sheetsFetch(
+    `${SHEETS_API}/${encodedId}/values/purchases!A2:U?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING`
+  );
+  return (data.values || [])
+    .map((row, idx) => rowToPurchase(row, idx + 2))
+    .filter((p) => p.id || p.item);
+}
+
+export async function appendPurchases(list) {
+  return withWriteLock(async () => {
+    const spreadsheetId = await ensureInitialized();
+    const encodedId = encodeURIComponent(spreadsheetId);
+    await sheetsFetch(
+      `${SHEETS_API}/${encodedId}/values/purchases!A:U:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ values: list.map(purchaseToRow) }),
+      }
+    );
+  });
+}
+
+export async function updatePurchaseRow(rowNumber, expectedId, purchase) {
+  return updateRowById({
+    tab: 'purchases',
+    lastCol: 'U',
+    rowNumber,
+    expectedId,
+    rowValues: purchaseToRow(purchase),
+    label: 'Purchase',
+  });
+}
+
+// --- subscriptions ---
+function rowToSubscription(row, rowNumber) {
+  return {
+    rowNumber,
+    id: String(row[0] || '').trim(),
+    service: String(row[1] || '').trim(),
+    plan: String(row[2] || '').trim(),
+    price: parseOptionalCost(row[3]) ?? 0,
+    currency: String(row[4] || 'CAD').trim().toUpperCase(),
+    billing_cycle: String(row[5] || 'monthly').trim().toLowerCase(),
+    next_renewal: String(row[6] || '').trim(),
+    auto_renew: parseBoolDefaultTrue(row[7]),
+    payment_last4: String(row[8] || '').trim(),
+    cancel_url: String(row[9] || '').trim(),
+    status: String(row[10] || 'active').trim().toLowerCase(),
+    decision: String(row[11] || 'keep').trim().toLowerCase(),
+    notes: String(row[12] || '').trim(),
+    added_at: String(row[13] || '').trim(),
+    updated_at: String(row[14] || '').trim(),
+  };
+}
+
+function subscriptionToRow(s) {
+  return [
+    s.id,
+    s.service,
+    s.plan || '',
+    Number.isFinite(Number(s.price)) ? Number(s.price) : 0,
+    s.currency || 'CAD',
+    s.billing_cycle || 'monthly',
+    s.next_renewal || '',
+    s.auto_renew === false ? 'false' : 'true',
+    s.payment_last4 || '',
+    s.cancel_url || '',
+    s.status || 'active',
+    s.decision || 'keep',
+    s.notes || '',
+    s.added_at,
+    s.updated_at,
+  ];
+}
+
+export async function getAllSubscriptions() {
+  const spreadsheetId = await ensureInitialized();
+  const encodedId = encodeURIComponent(spreadsheetId);
+  const data = await sheetsFetch(
+    `${SHEETS_API}/${encodedId}/values/subscriptions!A2:O?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING`
+  );
+  return (data.values || [])
+    .map((row, idx) => rowToSubscription(row, idx + 2))
+    .filter((s) => s.id || s.service);
+}
+
+export async function appendSubscriptions(list) {
+  return withWriteLock(async () => {
+    const spreadsheetId = await ensureInitialized();
+    const encodedId = encodeURIComponent(spreadsheetId);
+    await sheetsFetch(
+      `${SHEETS_API}/${encodedId}/values/subscriptions!A:O:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ values: list.map(subscriptionToRow) }),
+      }
+    );
+  });
+}
+
+export async function updateSubscriptionRow(rowNumber, expectedId, sub) {
+  return updateRowById({
+    tab: 'subscriptions',
+    lastCol: 'O',
+    rowNumber,
+    expectedId,
+    rowValues: subscriptionToRow(sub),
+    label: 'Subscription',
   });
 }

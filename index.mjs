@@ -7,20 +7,32 @@ import { z } from 'zod';
 import { getCredentials } from './auth-handler.mjs';
 import { getPublicOrigin, handleOAuthRoutes, verifyMcpBearerToken } from './mcp-oauth.mjs';
 import {
+  addDaysToYyyyMmDd,
   appendGymEquipment,
   appendItems,
+  appendKitchenTools,
+  appendPurchases,
   appendReceipt,
   appendRecipe,
+  appendSubscriptions,
   batchUpdateItems,
+  computePurchaseDerivedDates,
   getAllGymEquipment,
   getAllItems,
+  getAllKitchenTools,
+  getAllPurchases,
   getAllRecipes,
+  getAllSubscriptions,
   getBudgetDataset,
   getInventoryLogs,
   getItemsAndRecipes,
+  getTorontoToday,
   updateGymEquipmentRow,
   updateItemRow,
+  updateKitchenToolRow,
+  updatePurchaseRow,
   updateRecipeRow,
+  updateSubscriptionRow,
   upsertBudget,
 } from './sheets-client.mjs';
 
@@ -52,6 +64,26 @@ const GYM_CATEGORY_ENUM = z.enum([
   'other',
 ]);
 const GYM_STATUS_ENUM = z.enum(['active', 'maintenance', 'retired']);
+const KITCHEN_CATEGORY_ENUM = z.enum([
+  'cookware',
+  'pressure_cooker',
+  'small_appliance',
+  'bakeware',
+  'knives_utensils',
+  'thermometer_scale',
+  'storage',
+  'other',
+]);
+const KITCHEN_STATUS_ENUM = z.enum(['active', 'maintenance', 'retired']);
+const PURCHASE_STATUS_ENUM = z.enum(['ordered', 'shipped', 'delivered', 'returned', 'cancelled']);
+const SUB_BILLING_ENUM = z.enum(['monthly', 'yearly', 'other']);
+const SUB_STATUS_ENUM = z.enum(['active', 'trial', 'paused', 'cancelled']);
+const SUB_DECISION_ENUM = z.enum(['keep', 'review', 'cancel']);
+const LAST4_SCHEMA = z
+  .string()
+  .trim()
+  .regex(/^\d{4}$/, 'Must be exactly 4 digits (card last4 only, never full card numbers)')
+  .optional();
 
 const DATE_YYYY_MM_DD = z
   .string()
@@ -228,7 +260,7 @@ function resolveTargetItem(all, { id, name_query, includeInactive = false }) {
 function createVaultServer() {
   const server = new McpServer({
     name: 'vault',
-    version: '0.3.0',
+    version: '0.4.0',
   });
 
   // 1. add_items
@@ -1488,6 +1520,723 @@ function createVaultServer() {
         by_category: byCategory,
         maintenance_items: maintenanceItems,
         equipment: filtered.slice(0, limit),
+      });
+    }
+  );
+
+  // 16. add_kitchen_tools
+  server.registerTool(
+    'add_kitchen_tools',
+    {
+      description:
+        'Batch-add cookware, appliances, knives, thermometers, or storage tools to the kitchen_tools worksheet.',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+      inputSchema: {
+        items: z
+          .array(
+            z.object({
+              name: z.string().trim().min(1).max(200),
+              category: KITCHEN_CATEGORY_ENUM.default('other'),
+              brand: z.string().trim().max(100).optional(),
+              model: z.string().trim().max(100).optional(),
+              size_or_capacity: z.string().trim().max(100).optional(),
+              material: z.string().trim().max(100).optional(),
+              quantity: z.number().int().positive().max(1000).default(1),
+              location: z.string().trim().min(1).max(60).default('kitchen'),
+              care_notes: z.string().trim().max(500).optional(),
+              status: KITCHEN_STATUS_ENUM.default('active'),
+            })
+          )
+          .min(1)
+          .max(50),
+      },
+    },
+    async ({ items }) => {
+      const now = new Date().toISOString();
+      const newRows = items.map((input) => ({
+        id: crypto.randomUUID().slice(0, 12),
+        name: input.name,
+        category: input.category,
+        brand: input.brand || '',
+        model: input.model || '',
+        size_or_capacity: input.size_or_capacity || '',
+        material: input.material || '',
+        quantity: input.quantity,
+        location: input.location.toLowerCase(),
+        care_notes: input.care_notes || '',
+        status: input.status,
+        added_at: now,
+        updated_at: now,
+      }));
+      await appendKitchenTools(newRows);
+      return textResult({ added_count: newRows.length, kitchen_tools: newRows });
+    }
+  );
+
+  // 17. update_kitchen_tool
+  server.registerTool(
+    'update_kitchen_tool',
+    {
+      description:
+        'Update kitchen tool details, location, care_notes, or status (active | maintenance | retired). No hard deletes.',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+      inputSchema: z
+        .object({
+          id: z.string().trim().min(1).optional(),
+          name_query: z.string().trim().min(1).max(200).optional(),
+          name: z.string().trim().min(1).max(200).optional(),
+          category: KITCHEN_CATEGORY_ENUM.optional(),
+          brand: z.string().trim().max(100).optional(),
+          model: z.string().trim().max(100).optional(),
+          size_or_capacity: z.string().trim().max(100).optional(),
+          material: z.string().trim().max(100).optional(),
+          quantity: z.number().int().positive().max(1000).optional(),
+          location: z.string().trim().min(1).max(60).optional(),
+          care_notes: z.string().trim().max(500).optional(),
+          status: KITCHEN_STATUS_ENUM.optional(),
+        })
+        .refine((v) => Boolean(v.id || v.name_query), {
+          message: 'Provide either id or name_query.',
+        }),
+    },
+    async ({ id, name_query, ...patch }) => {
+      const all = await getAllKitchenTools();
+      let target = null;
+      if (id) {
+        target = all.find((t) => t.id === id);
+        if (!target) return textResult({ error: `No kitchen tool found with id "${id}".` }, true);
+      } else {
+        const q = name_query.trim().toLowerCase();
+        const matches = all.filter((t) => t.name.toLowerCase().includes(q));
+        if (matches.length === 0) {
+          return textResult({ error: `No kitchen tool found matching "${name_query}".` }, true);
+        }
+        if (matches.length > 1) {
+          const exact = matches.filter((m) => m.name.toLowerCase() === q);
+          if (exact.length === 1) target = exact[0];
+          else {
+            return textResult(
+              {
+                error: `Multiple kitchen tools match "${name_query}". Specify the exact id.`,
+                matches: matches.slice(0, 10).map((m) => ({ id: m.id, name: m.name, status: m.status })),
+              },
+              true
+            );
+          }
+        } else {
+          target = matches[0];
+        }
+      }
+
+      const updated = {
+        ...target,
+        ...(patch.name !== undefined ? { name: patch.name } : {}),
+        ...(patch.category !== undefined ? { category: patch.category } : {}),
+        ...(patch.brand !== undefined ? { brand: patch.brand } : {}),
+        ...(patch.model !== undefined ? { model: patch.model } : {}),
+        ...(patch.size_or_capacity !== undefined ? { size_or_capacity: patch.size_or_capacity } : {}),
+        ...(patch.material !== undefined ? { material: patch.material } : {}),
+        ...(patch.quantity !== undefined ? { quantity: patch.quantity } : {}),
+        ...(patch.location !== undefined ? { location: patch.location.toLowerCase() } : {}),
+        ...(patch.care_notes !== undefined ? { care_notes: patch.care_notes } : {}),
+        ...(patch.status !== undefined ? { status: patch.status } : {}),
+        updated_at: new Date().toISOString(),
+      };
+      await updateKitchenToolRow(target.rowNumber, target.id, updated);
+      return textResult({ updated: true, kitchen_tool: updated });
+    }
+  );
+
+  // 18. list_kitchen_tools
+  server.registerTool(
+    'list_kitchen_tools',
+    {
+      description:
+        'List kitchen tools filtered by location, category, status (default active), or keyword.',
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+      inputSchema: {
+        location: z.string().trim().min(1).max(60).optional(),
+        category: KITCHEN_CATEGORY_ENUM.optional(),
+        status: z.enum(['active', 'maintenance', 'retired', 'all']).default('active'),
+        query: z.string().trim().min(1).max(200).optional(),
+        limit: z.number().int().positive().max(200).default(100),
+      },
+    },
+    async ({ location, category, status, query, limit }) => {
+      const all = await getAllKitchenTools();
+      const locFilter = location ? location.trim().toLowerCase() : null;
+      const q = query ? query.trim().toLowerCase() : null;
+
+      const filtered = all.filter((t) => {
+        if (status !== 'all' && t.status !== status) return false;
+        if (locFilter && t.location !== locFilter) return false;
+        if (category && t.category !== category) return false;
+        if (q) {
+          const hay = `${t.name} ${t.category} ${t.brand} ${t.model} ${t.material} ${t.care_notes}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      const byLocation = {};
+      const byCategory = {};
+      for (const t of filtered) {
+        byLocation[t.location] = (byLocation[t.location] || 0) + 1;
+        byCategory[t.category] = (byCategory[t.category] || 0) + 1;
+      }
+      const maintenanceItems = all
+        .filter((t) => t.status === 'maintenance' && (!locFilter || t.location === locFilter))
+        .slice(0, 20)
+        .map((t) => ({ id: t.id, name: t.name, care_notes: t.care_notes || undefined }));
+
+      return textResult({
+        total_matching: filtered.length,
+        returned: Math.min(filtered.length, limit),
+        by_location: byLocation,
+        by_category: byCategory,
+        maintenance_items: maintenanceItems,
+        kitchen_tools: filtered.slice(0, limit),
+      });
+    }
+  );
+
+  // 19. add_purchases
+  server.registerTool(
+    'add_purchases',
+    {
+      description:
+        'Batch-add durable/non-grocery purchases to the purchases worksheet. Auto-computes return_by and warranty_until from delivered_date (else order_date). Store card last4 only.',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+      inputSchema: {
+        items: z
+          .array(
+            z.object({
+              item: z.string().trim().min(1).max(200),
+              store: z.string().trim().max(100).optional(),
+              order_number: z.string().trim().max(100).optional(),
+              order_date: DATE_YYYY_MM_DD.optional().describe('Defaults to today in America/Toronto'),
+              total: z.number().finite().nonnegative().max(1_000_000).optional(),
+              currency: z.string().trim().min(3).max(5).default('CAD'),
+              payment_last4: LAST4_SCHEMA,
+              status: PURCHASE_STATUS_ENUM.default('ordered'),
+              carrier: z.string().trim().max(60).optional(),
+              tracking_number: z.string().trim().max(120).optional(),
+              delivered_date: DATE_YYYY_MM_DD.optional(),
+              return_window_days: z.number().int().nonnegative().max(3650).optional(),
+              warranty_months: z.number().int().nonnegative().max(600).optional(),
+              credits_note: z.string().trim().max(300).optional(),
+              linked_id: z.string().trim().max(60).optional(),
+              notes: z.string().trim().max(500).optional(),
+            })
+          )
+          .min(1)
+          .max(50),
+      },
+    },
+    async ({ items }) => {
+      const nowIso = new Date().toISOString();
+      const todayToronto = getTorontoToday();
+      const newRows = items.map((input) => {
+        const orderDate = input.order_date || todayToronto;
+        const deliveredDate = input.delivered_date || '';
+        const { return_by, warranty_until } = computePurchaseDerivedDates({
+          order_date: orderDate,
+          delivered_date: deliveredDate,
+          return_window_days: input.return_window_days,
+          warranty_months: input.warranty_months,
+        });
+        return {
+          id: crypto.randomUUID().slice(0, 12),
+          item: input.item,
+          store: input.store || '',
+          order_number: input.order_number || '',
+          order_date: orderDate,
+          total: input.total !== undefined ? input.total : null,
+          currency: input.currency.toUpperCase(),
+          payment_last4: input.payment_last4 || '',
+          status: input.status,
+          carrier: input.carrier || '',
+          tracking_number: input.tracking_number || '',
+          delivered_date: deliveredDate,
+          return_window_days: input.return_window_days !== undefined ? input.return_window_days : null,
+          return_by,
+          warranty_months: input.warranty_months !== undefined ? input.warranty_months : null,
+          warranty_until,
+          credits_note: input.credits_note || '',
+          linked_id: input.linked_id || '',
+          notes: input.notes || '',
+          added_at: nowIso,
+          updated_at: nowIso,
+        };
+      });
+      await appendPurchases(newRows);
+      return textResult({ added_count: newRows.length, purchases: newRows });
+    }
+  );
+
+  // 20. update_purchase
+  server.registerTool(
+    'update_purchase',
+    {
+      description:
+        'Update a purchase (status, delivery date, tracking, return/warranty windows, credits_note, linked_id). Automatically recomputes return_by and warranty_until.',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+      inputSchema: z
+        .object({
+          id: z.string().trim().min(1).optional(),
+          order_number: z.string().trim().min(1).max(100).optional(),
+          item_query: z.string().trim().min(1).max(200).optional(),
+          item: z.string().trim().min(1).max(200).optional(),
+          store: z.string().trim().max(100).optional(),
+          order_date: DATE_YYYY_MM_DD.optional(),
+          total: z.number().finite().nonnegative().max(1_000_000).optional(),
+          currency: z.string().trim().min(3).max(5).optional(),
+          payment_last4: LAST4_SCHEMA,
+          status: PURCHASE_STATUS_ENUM.optional(),
+          carrier: z.string().trim().max(60).optional(),
+          tracking_number: z.string().trim().max(120).optional(),
+          delivered_date: z.union([DATE_YYYY_MM_DD, z.literal('')]).optional(),
+          return_window_days: z.number().int().nonnegative().max(3650).optional(),
+          warranty_months: z.number().int().nonnegative().max(600).optional(),
+          credits_note: z.string().trim().max(300).optional(),
+          linked_id: z.string().trim().max(60).optional(),
+          notes: z.string().trim().max(500).optional(),
+        })
+        .refine((v) => Boolean(v.id || v.order_number || v.item_query), {
+          message: 'Provide id, order_number, or item_query.',
+        }),
+    },
+    async ({ id, order_number, item_query, ...patch }) => {
+      const all = await getAllPurchases();
+      let target = null;
+      if (id) {
+        target = all.find((p) => p.id === id);
+        if (!target) return textResult({ error: `No purchase found with id "${id}".` }, true);
+      } else if (order_number) {
+        const matches = all.filter((p) => p.order_number.toLowerCase() === order_number.trim().toLowerCase());
+        if (matches.length === 1) target = matches[0];
+        else if (matches.length === 0) {
+          return textResult({ error: `No purchase found with order_number "${order_number}".` }, true);
+        } else {
+          return textResult(
+            {
+              error: `Multiple purchases share order_number "${order_number}". Specify the exact id.`,
+              matches: matches.slice(0, 10).map((m) => ({ id: m.id, item: m.item, status: m.status })),
+            },
+            true
+          );
+        }
+      } else {
+        const q = item_query.trim().toLowerCase();
+        const matches = all.filter((p) => p.item.toLowerCase().includes(q));
+        if (matches.length === 0) {
+          return textResult({ error: `No purchase found matching "${item_query}".` }, true);
+        }
+        if (matches.length > 1) {
+          const exact = matches.filter((m) => m.item.toLowerCase() === q);
+          if (exact.length === 1) target = exact[0];
+          else {
+            return textResult(
+              {
+                error: `Multiple purchases match "${item_query}". Specify the exact id.`,
+                matches: matches.slice(0, 10).map((m) => ({ id: m.id, item: m.item, order_date: m.order_date })),
+              },
+              true
+            );
+          }
+        } else {
+          target = matches[0];
+        }
+      }
+
+      const merged = {
+        ...target,
+        ...(patch.item !== undefined ? { item: patch.item } : {}),
+        ...(patch.store !== undefined ? { store: patch.store } : {}),
+        ...(patch.order_date !== undefined ? { order_date: patch.order_date } : {}),
+        ...(patch.total !== undefined ? { total: patch.total } : {}),
+        ...(patch.currency !== undefined ? { currency: patch.currency.toUpperCase() } : {}),
+        ...(patch.payment_last4 !== undefined ? { payment_last4: patch.payment_last4 } : {}),
+        ...(patch.status !== undefined ? { status: patch.status } : {}),
+        ...(patch.carrier !== undefined ? { carrier: patch.carrier } : {}),
+        ...(patch.tracking_number !== undefined ? { tracking_number: patch.tracking_number } : {}),
+        ...(patch.delivered_date !== undefined ? { delivered_date: patch.delivered_date } : {}),
+        ...(patch.return_window_days !== undefined ? { return_window_days: patch.return_window_days } : {}),
+        ...(patch.warranty_months !== undefined ? { warranty_months: patch.warranty_months } : {}),
+        ...(patch.credits_note !== undefined ? { credits_note: patch.credits_note } : {}),
+        ...(patch.linked_id !== undefined ? { linked_id: patch.linked_id } : {}),
+        ...(patch.notes !== undefined ? { notes: patch.notes } : {}),
+        updated_at: new Date().toISOString(),
+      };
+      const { return_by, warranty_until } = computePurchaseDerivedDates(merged);
+      merged.return_by = return_by;
+      merged.warranty_until = warranty_until;
+
+      await updatePurchaseRow(target.rowNumber, target.id, merged);
+      return textResult({ updated: true, purchase: merged });
+    }
+  );
+
+  // 21. list_purchases
+  server.registerTool(
+    'list_purchases',
+    {
+      description: 'List purchases filtered by status, store, or keyword.',
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+      inputSchema: {
+        status: z.enum(['ordered', 'shipped', 'delivered', 'returned', 'cancelled', 'all']).default('all'),
+        store: z.string().trim().min(1).max(100).optional(),
+        query: z.string().trim().min(1).max(200).optional(),
+        limit: z.number().int().positive().max(200).default(100),
+      },
+    },
+    async ({ status, store, query, limit }) => {
+      const all = await getAllPurchases();
+      const storeFilter = store ? store.trim().toLowerCase() : null;
+      const q = query ? query.trim().toLowerCase() : null;
+
+      const filtered = all
+        .filter((p) => {
+          if (status !== 'all' && p.status !== status) return false;
+          if (storeFilter && !p.store.toLowerCase().includes(storeFilter)) return false;
+          if (q) {
+            const hay = `${p.item} ${p.store} ${p.order_number} ${p.credits_note} ${p.notes}`.toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        })
+        .sort((a, b) => (b.order_date || '').localeCompare(a.order_date || ''));
+
+      return textResult({
+        total_matching: filtered.length,
+        returned: Math.min(filtered.length, limit),
+        purchases: filtered.slice(0, limit),
+      });
+    }
+  );
+
+  // 22. get_purchase_alerts
+  server.registerTool(
+    'get_purchase_alerts',
+    {
+      description:
+        'Check purchase alerts in America/Toronto time: return windows closing, warranties ending, credits_note dates, and orders not delivered after 21 days.',
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+      inputSchema: {
+        days_ahead: z.number().int().min(1).max(365).default(14),
+      },
+    },
+    async ({ days_ahead }) => {
+      const all = await getAllPurchases();
+      const today = getTorontoToday();
+      const cutoff = addDaysToYyyyMmDd(today, days_ahead);
+      const staleOrderCutoff = addDaysToYyyyMmDd(today, -21);
+
+      const returnWindowsClosing = [];
+      const warrantiesEnding = [];
+      const creditsNoteDates = [];
+      const notDeliveredOver21d = [];
+
+      for (const p of all) {
+        if (p.status === 'returned' || p.status === 'cancelled') continue;
+
+        if (p.return_by && p.return_by >= today && p.return_by <= cutoff) {
+          returnWindowsClosing.push({
+            id: p.id,
+            item: p.item,
+            store: p.store,
+            return_by: p.return_by,
+            status: p.status,
+          });
+        }
+        if (p.warranty_until && p.warranty_until >= today && p.warranty_until <= cutoff) {
+          warrantiesEnding.push({
+            id: p.id,
+            item: p.item,
+            store: p.store,
+            warranty_until: p.warranty_until,
+          });
+        }
+        if (p.credits_note) {
+          const dates = p.credits_note.match(/\b\d{4}-\d{2}-\d{2}\b/g) || [];
+          const matchingDates = dates.filter((d) => d >= today && d <= cutoff);
+          if (matchingDates.length > 0 || dates.length > 0) {
+            creditsNoteDates.push({
+              id: p.id,
+              item: p.item,
+              store: p.store,
+              credits_note: p.credits_note,
+              dates_in_window: matchingDates,
+            });
+          }
+        }
+        if ((p.status === 'ordered' || p.status === 'shipped') && p.order_date && p.order_date <= staleOrderCutoff) {
+          notDeliveredOver21d.push({
+            id: p.id,
+            item: p.item,
+            store: p.store,
+            order_number: p.order_number,
+            order_date: p.order_date,
+            status: p.status,
+            tracking_number: p.tracking_number || undefined,
+          });
+        }
+      }
+
+      return textResult({
+        as_of_toronto: today,
+        days_ahead,
+        cutoff_date: cutoff,
+        return_windows_closing: returnWindowsClosing,
+        warranties_ending: warrantiesEnding,
+        credits_note_dates: creditsNoteDates,
+        not_delivered_after_21_days: notDeliveredOver21d,
+      });
+    }
+  );
+
+  // 23. add_subscriptions
+  server.registerTool(
+    'add_subscriptions',
+    {
+      description:
+        'Batch-add recurring subscriptions/memberships to the subscriptions worksheet. Store card last4 only.',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+      inputSchema: {
+        items: z
+          .array(
+            z.object({
+              service: z.string().trim().min(1).max(200),
+              plan: z.string().trim().max(100).optional(),
+              price: z.number().finite().nonnegative().max(100_000),
+              currency: z.string().trim().min(3).max(5).default('CAD'),
+              billing_cycle: SUB_BILLING_ENUM.default('monthly'),
+              next_renewal: DATE_YYYY_MM_DD.optional(),
+              auto_renew: z.boolean().default(true),
+              payment_last4: LAST4_SCHEMA,
+              cancel_url: z.string().trim().max(300).optional(),
+              status: SUB_STATUS_ENUM.default('active'),
+              decision: SUB_DECISION_ENUM.default('keep'),
+              notes: z.string().trim().max(500).optional(),
+            })
+          )
+          .min(1)
+          .max(50),
+      },
+    },
+    async ({ items }) => {
+      const nowIso = new Date().toISOString();
+      const newRows = items.map((input) => ({
+        id: crypto.randomUUID().slice(0, 12),
+        service: input.service,
+        plan: input.plan || '',
+        price: input.price,
+        currency: input.currency.toUpperCase(),
+        billing_cycle: input.billing_cycle,
+        next_renewal: input.next_renewal || '',
+        auto_renew: input.auto_renew,
+        payment_last4: input.payment_last4 || '',
+        cancel_url: input.cancel_url || '',
+        status: input.status,
+        decision: input.decision,
+        notes: input.notes || '',
+        added_at: nowIso,
+        updated_at: nowIso,
+      }));
+      await appendSubscriptions(newRows);
+      return textResult({ added_count: newRows.length, subscriptions: newRows });
+    }
+  );
+
+  // 24. update_subscription
+  server.registerTool(
+    'update_subscription',
+    {
+      description:
+        'Update a subscription (price, next_renewal, auto_renew, status, decision, notes). No hard deletes.',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+      inputSchema: z
+        .object({
+          id: z.string().trim().min(1).optional(),
+          service_query: z.string().trim().min(1).max(200).optional(),
+          service: z.string().trim().min(1).max(200).optional(),
+          plan: z.string().trim().max(100).optional(),
+          price: z.number().finite().nonnegative().max(100_000).optional(),
+          currency: z.string().trim().min(3).max(5).optional(),
+          billing_cycle: SUB_BILLING_ENUM.optional(),
+          next_renewal: z.union([DATE_YYYY_MM_DD, z.literal('')]).optional(),
+          auto_renew: z.boolean().optional(),
+          payment_last4: LAST4_SCHEMA,
+          cancel_url: z.string().trim().max(300).optional(),
+          status: SUB_STATUS_ENUM.optional(),
+          decision: SUB_DECISION_ENUM.optional(),
+          notes: z.string().trim().max(500).optional(),
+        })
+        .refine((v) => Boolean(v.id || v.service_query), {
+          message: 'Provide either id or service_query.',
+        }),
+    },
+    async ({ id, service_query, ...patch }) => {
+      const all = await getAllSubscriptions();
+      let target = null;
+      if (id) {
+        target = all.find((s) => s.id === id);
+        if (!target) return textResult({ error: `No subscription found with id "${id}".` }, true);
+      } else {
+        const q = service_query.trim().toLowerCase();
+        const matches = all.filter((s) => s.service.toLowerCase().includes(q));
+        if (matches.length === 0) {
+          return textResult({ error: `No subscription found matching "${service_query}".` }, true);
+        }
+        if (matches.length > 1) {
+          const exact = matches.filter((m) => m.service.toLowerCase() === q);
+          if (exact.length === 1) target = exact[0];
+          else {
+            return textResult(
+              {
+                error: `Multiple subscriptions match "${service_query}". Specify the exact id.`,
+                matches: matches.slice(0, 10).map((m) => ({ id: m.id, service: m.service, plan: m.plan, status: m.status })),
+              },
+              true
+            );
+          }
+        } else {
+          target = matches[0];
+        }
+      }
+
+      const updated = {
+        ...target,
+        ...(patch.service !== undefined ? { service: patch.service } : {}),
+        ...(patch.plan !== undefined ? { plan: patch.plan } : {}),
+        ...(patch.price !== undefined ? { price: patch.price } : {}),
+        ...(patch.currency !== undefined ? { currency: patch.currency.toUpperCase() } : {}),
+        ...(patch.billing_cycle !== undefined ? { billing_cycle: patch.billing_cycle } : {}),
+        ...(patch.next_renewal !== undefined ? { next_renewal: patch.next_renewal } : {}),
+        ...(patch.auto_renew !== undefined ? { auto_renew: patch.auto_renew } : {}),
+        ...(patch.payment_last4 !== undefined ? { payment_last4: patch.payment_last4 } : {}),
+        ...(patch.cancel_url !== undefined ? { cancel_url: patch.cancel_url } : {}),
+        ...(patch.status !== undefined ? { status: patch.status } : {}),
+        ...(patch.decision !== undefined ? { decision: patch.decision } : {}),
+        ...(patch.notes !== undefined ? { notes: patch.notes } : {}),
+        updated_at: new Date().toISOString(),
+      };
+      await updateSubscriptionRow(target.rowNumber, target.id, updated);
+      return textResult({ updated: true, subscription: updated });
+    }
+  );
+
+  // 25. list_subscriptions
+  server.registerTool(
+    'list_subscriptions',
+    {
+      description: 'List subscriptions filtered by status, decision, billing_cycle, or keyword.',
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+      inputSchema: {
+        status: z.enum(['active', 'trial', 'paused', 'cancelled', 'all']).default('all'),
+        decision: z.enum(['keep', 'review', 'cancel', 'all']).default('all'),
+        billing_cycle: z.enum(['monthly', 'yearly', 'other', 'all']).default('all'),
+        query: z.string().trim().min(1).max(200).optional(),
+        limit: z.number().int().positive().max(200).default(100),
+      },
+    },
+    async ({ status, decision, billing_cycle, query, limit }) => {
+      const all = await getAllSubscriptions();
+      const q = query ? query.trim().toLowerCase() : null;
+      const filtered = all.filter((s) => {
+        if (status !== 'all' && s.status !== status) return false;
+        if (decision !== 'all' && s.decision !== decision) return false;
+        if (billing_cycle !== 'all' && s.billing_cycle !== billing_cycle) return false;
+        if (q) {
+          const hay = `${s.service} ${s.plan} ${s.notes}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+      return textResult({
+        total_matching: filtered.length,
+        returned: Math.min(filtered.length, limit),
+        subscriptions: filtered.slice(0, limit),
+      });
+    }
+  );
+
+  // 26. get_subscription_report
+  server.registerTool(
+    'get_subscription_report',
+    {
+      description:
+        'Report upcoming subscription renewals in America/Toronto time, monthly + yearly totals per currency, and items marked decision=review or cancel.',
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+      inputSchema: {
+        days_ahead: z.number().int().min(1).max(365).default(30),
+      },
+    },
+    async ({ days_ahead }) => {
+      const all = await getAllSubscriptions();
+      const today = getTorontoToday();
+      const cutoff = addDaysToYyyyMmDd(today, days_ahead);
+
+      const upcomingRenewals = [];
+      const totalsByCurrency = {};
+      const flaggedDecision = [];
+
+      for (const s of all) {
+        const isLive = s.status === 'active' || s.status === 'trial';
+        if (isLive) {
+          const cur = s.currency || 'CAD';
+          if (!totalsByCurrency[cur]) {
+            totalsByCurrency[cur] = { monthly_equivalent: 0, yearly_equivalent: 0, active_count: 0 };
+          }
+          totalsByCurrency[cur].active_count += 1;
+          if (s.billing_cycle === 'monthly') {
+            totalsByCurrency[cur].monthly_equivalent += s.price;
+            totalsByCurrency[cur].yearly_equivalent += s.price * 12;
+          } else if (s.billing_cycle === 'yearly') {
+            totalsByCurrency[cur].monthly_equivalent += s.price / 12;
+            totalsByCurrency[cur].yearly_equivalent += s.price;
+          }
+          if (s.next_renewal && s.next_renewal >= today && s.next_renewal <= cutoff) {
+            upcomingRenewals.push({
+              id: s.id,
+              service: s.service,
+              plan: s.plan,
+              price: s.price,
+              currency: cur,
+              next_renewal: s.next_renewal,
+              auto_renew: s.auto_renew,
+              decision: s.decision,
+            });
+          }
+        }
+        if (s.status !== 'cancelled' && (s.decision === 'review' || s.decision === 'cancel')) {
+          flaggedDecision.push({
+            id: s.id,
+            service: s.service,
+            plan: s.plan,
+            price: s.price,
+            currency: s.currency,
+            billing_cycle: s.billing_cycle,
+            decision: s.decision,
+            cancel_url: s.cancel_url || undefined,
+          });
+        }
+      }
+
+      for (const cur of Object.keys(totalsByCurrency)) {
+        totalsByCurrency[cur].monthly_equivalent = Number(totalsByCurrency[cur].monthly_equivalent.toFixed(2));
+        totalsByCurrency[cur].yearly_equivalent = Number(totalsByCurrency[cur].yearly_equivalent.toFixed(2));
+      }
+
+      upcomingRenewals.sort((a, b) => a.next_renewal.localeCompare(b.next_renewal));
+
+      return textResult({
+        as_of_toronto: today,
+        days_ahead,
+        cutoff_date: cutoff,
+        upcoming_renewals: upcomingRenewals,
+        totals_by_currency: totalsByCurrency,
+        review_or_cancel: flaggedDecision,
       });
     }
   );
