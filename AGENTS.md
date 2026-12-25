@@ -24,6 +24,8 @@ This document enables any autonomous coding agent to install, deploy, verify, an
   * `kitchen_tools` (`A1:M1`): `id | name | category | brand | model | size_or_capacity | material | quantity | location | care_notes | status | added_at | updated_at`
   * `purchases` (`A1:U1`): `id | item | store | order_number | order_date | total | currency | payment_last4 | status | carrier | tracking_number | delivered_date | return_window_days | return_by | warranty_months | warranty_until | credits_note | linked_id | notes | added_at | updated_at`
   * `subscriptions` (`A1:O1`): `id | service | plan | price | currency | billing_cycle | next_renewal | auto_renew | payment_last4 | cancel_url | status | decision | notes | added_at | updated_at`
+  * `care_log` (`A1:M1`): `id | person | logged_at | type | value | unit | medication | dose | notes | episode | status | added_at | updated_at`
+  * `journal` (`A1:L1`): `id | entry_date | kind | title | body | mood | tags | source | progress | status | added_at | updated_at`
   * Keep `status` (`active`, `consumed`, `discarded`) instead of deleting rows to preserve 12+ month retention.
   * `ensureInitialized()` automatically creates missing tabs and appends missing trailing header columns (e.g. `items!L1:M1`) without modifying existing tabs or rows.
 

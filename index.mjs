@@ -10,8 +10,10 @@ import { getCredentials } from './auth-handler.mjs';
 import { getPublicOrigin, handleOAuthRoutes, verifyMcpBearerToken } from './mcp-oauth.mjs';
 import {
   addDaysToYyyyMmDd,
+  appendCareEntries,
   appendGymEquipment,
   appendItems,
+  appendJournalEntries,
   appendKitchenTools,
   appendPurchases,
   appendReceipt,
@@ -19,8 +21,10 @@ import {
   appendSubscriptions,
   batchUpdateItems,
   computePurchaseDerivedDates,
+  getAllCareEntries,
   getAllGymEquipment,
   getAllItems,
+  getAllJournalEntries,
   getAllKitchenTools,
   getAllPurchases,
   getAllRecipes,
@@ -28,9 +32,12 @@ import {
   getBudgetDataset,
   getInventoryLogs,
   getItemsAndRecipes,
+  getTorontoIsoNow,
   getTorontoToday,
+  updateCareEntryRow,
   updateGymEquipmentRow,
   updateItemRow,
+  updateJournalEntryRow,
   updateKitchenToolRow,
   updatePurchaseRow,
   updateRecipeRow,
@@ -81,6 +88,10 @@ const PURCHASE_STATUS_ENUM = z.enum(['ordered', 'shipped', 'delivered', 'returne
 const SUB_BILLING_ENUM = z.enum(['monthly', 'yearly', 'other']);
 const SUB_STATUS_ENUM = z.enum(['active', 'trial', 'paused', 'cancelled']);
 const SUB_DECISION_ENUM = z.enum(['keep', 'review', 'cancel']);
+const CARE_TYPE_ENUM = z.enum(['temperature', 'medication', 'symptom', 'fluids', 'note', 'call']);
+const CARE_STATUS_ENUM = z.enum(['active', 'archived']);
+const JOURNAL_KIND_ENUM = z.enum(['journal', 'reading', 'learning', 'idea']);
+const JOURNAL_STATUS_ENUM = z.enum(['active', 'archived']);
 const LAST4_SCHEMA = z
   .string()
   .trim()
@@ -259,10 +270,73 @@ function resolveTargetItem(all, { id, name_query, includeInactive = false }) {
   return { target: matches[0] };
 }
 
+export function computeDoseStatus(
+  entries,
+  { person, medication, max_per_24h, min_hours_between, now = new Date() }
+) {
+  const nowMs = now.getTime();
+  const windowStartMs = nowMs - 24 * 3600 * 1000;
+  const pNorm = person.trim().toLowerCase();
+  const mNorm = medication.trim().toLowerCase();
+
+  const matching = entries
+    .map((e) => ({ entry: e, ms: Date.parse(e.logged_at) }))
+    .filter(
+      ({ entry, ms }) =>
+        entry.status === 'active' &&
+        entry.type === 'medication' &&
+        entry.person.trim().toLowerCase() === pNorm &&
+        entry.medication.trim().toLowerCase() === mNorm &&
+        Number.isFinite(ms) &&
+        ms >= windowStartMs &&
+        ms <= nowMs
+    )
+    .sort((a, b) => a.ms - b.ms);
+
+  const doses_taken = matching.length;
+  if (doses_taken === 0) {
+    return {
+      person,
+      medication,
+      as_of_toronto: getTorontoIsoNow(now),
+      window_start_toronto: getTorontoIsoNow(new Date(windowStartMs)),
+      max_per_24h,
+      min_hours_between,
+      doses_taken: 0,
+      last_dose_at: null,
+      next_allowed_at: null,
+      can_take_now: true,
+    };
+  }
+
+  const last = matching[doses_taken - 1];
+  const intervalAllowedMs =
+    min_hours_between > 0 ? last.ms + min_hours_between * 3600 * 1000 : last.ms;
+  const capAllowedMs =
+    doses_taken >= max_per_24h
+      ? matching[doses_taken - max_per_24h].ms + 24 * 3600 * 1000
+      : 0;
+  const nextAllowedMs = Math.max(intervalAllowedMs, capAllowedMs);
+  const can_take_now = nowMs >= nextAllowedMs;
+
+  return {
+    person: last.entry.person,
+    medication: last.entry.medication,
+    as_of_toronto: getTorontoIsoNow(now),
+    window_start_toronto: getTorontoIsoNow(new Date(windowStartMs)),
+    max_per_24h,
+    min_hours_between,
+    doses_taken,
+    last_dose_at: last.entry.logged_at,
+    next_allowed_at: getTorontoIsoNow(new Date(nextAllowedMs)),
+    can_take_now,
+  };
+}
+
 export function createVaultServer() {
   const server = new McpServer({
     name: 'vault',
-    version: '0.4.0',
+    version: '0.5.0',
   });
 
   // 1. add_items
@@ -2233,6 +2307,355 @@ export function createVaultServer() {
         upcoming_renewals: upcomingRenewals,
         totals_by_currency: totalsByCurrency,
         review_or_cancel: flaggedDecision,
+      });
+    }
+  );
+
+  // 27. add_care_entries
+  server.registerTool(
+    'add_care_entries',
+    {
+      description:
+        'Batch-add household care log entries (temperature, medication, symptom, fluids, note, call) for family members to the care_log worksheet.',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+      inputSchema: {
+        items: z
+          .array(
+            z.object({
+              person: z.string().trim().min(1).max(100),
+              logged_at: z.string().trim().min(1).max(50).optional(),
+              type: CARE_TYPE_ENUM,
+              value: z.union([z.string().trim().max(200), z.number()]).optional(),
+              unit: z.string().trim().max(40).optional(),
+              medication: z.string().trim().max(200).optional(),
+              dose: z.string().trim().max(100).optional(),
+              notes: z.string().trim().max(1000).optional(),
+              episode: z.string().trim().max(100).optional(),
+              status: CARE_STATUS_ENUM.default('active'),
+            })
+          )
+          .min(1)
+          .max(50),
+      },
+    },
+    async ({ items }) => {
+      const nowIso = new Date().toISOString();
+      const defaultLoggedAt = getTorontoIsoNow();
+      const newRows = [];
+      for (let i = 0; i < items.length; i++) {
+        const input = items[i];
+        const loggedAt = input.logged_at || defaultLoggedAt;
+        if (Number.isNaN(Date.parse(loggedAt))) {
+          return textResult(
+            { error: `Invalid logged_at timestamp at items[${i}]: "${loggedAt}".` },
+            true
+          );
+        }
+        newRows.push({
+          id: crypto.randomUUID().slice(0, 12),
+          person: input.person,
+          logged_at: loggedAt,
+          type: input.type,
+          value: input.value === undefined ? '' : String(input.value),
+          unit: input.unit || '',
+          medication: input.medication || '',
+          dose: input.dose || '',
+          notes: input.notes || '',
+          episode: input.episode || '',
+          status: input.status,
+          added_at: nowIso,
+          updated_at: nowIso,
+        });
+      }
+      await appendCareEntries(newRows);
+      return textResult({ added_count: newRows.length, care_entries: newRows });
+    }
+  );
+
+  // 28. update_care_entry
+  server.registerTool(
+    'update_care_entry',
+    {
+      description:
+        'Update an existing care_log entry by id (e.g. fix logged_at, dose, notes, episode, or archive). No hard deletes.',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+      inputSchema: {
+        id: z.string().trim().min(1),
+        person: z.string().trim().min(1).max(100).optional(),
+        logged_at: z.string().trim().min(1).max(50).optional(),
+        type: CARE_TYPE_ENUM.optional(),
+        value: z.union([z.string().trim().max(200), z.number()]).optional(),
+        unit: z.string().trim().max(40).optional(),
+        medication: z.string().trim().max(200).optional(),
+        dose: z.string().trim().max(100).optional(),
+        notes: z.string().trim().max(1000).optional(),
+        episode: z.string().trim().max(100).optional(),
+        status: CARE_STATUS_ENUM.optional(),
+      },
+    },
+    async ({ id, ...patch }) => {
+      const hasPatch = Object.values(patch).some((v) => v !== undefined);
+      if (!hasPatch) {
+        return textResult({ error: 'Provide at least one field to update.' }, true);
+      }
+      if (patch.logged_at !== undefined && Number.isNaN(Date.parse(patch.logged_at))) {
+        return textResult({ error: `Invalid logged_at timestamp: "${patch.logged_at}".` }, true);
+      }
+      const all = await getAllCareEntries();
+      const target = all.find((c) => c.id === id);
+      if (!target) {
+        return textResult({ error: `No care entry found with id "${id}".` }, true);
+      }
+      const updated = {
+        ...target,
+        ...(patch.person !== undefined ? { person: patch.person } : {}),
+        ...(patch.logged_at !== undefined ? { logged_at: patch.logged_at } : {}),
+        ...(patch.type !== undefined ? { type: patch.type } : {}),
+        ...(patch.value !== undefined ? { value: String(patch.value) } : {}),
+        ...(patch.unit !== undefined ? { unit: patch.unit } : {}),
+        ...(patch.medication !== undefined ? { medication: patch.medication } : {}),
+        ...(patch.dose !== undefined ? { dose: patch.dose } : {}),
+        ...(patch.notes !== undefined ? { notes: patch.notes } : {}),
+        ...(patch.episode !== undefined ? { episode: patch.episode } : {}),
+        ...(patch.status !== undefined ? { status: patch.status } : {}),
+        updated_at: new Date().toISOString(),
+      };
+      await updateCareEntryRow(target.rowNumber, target.id, updated);
+      return textResult({ updated: true, care_entry: updated });
+    }
+  );
+
+  // 29. list_care_entries
+  server.registerTool(
+    'list_care_entries',
+    {
+      description:
+        'List household care_log entries, optionally filtered by person, episode, type, status, or since (YYYY-MM-DD or ISO timestamp).',
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+      inputSchema: {
+        person: z.string().trim().min(1).max(100).optional(),
+        episode: z.string().trim().min(1).max(100).optional(),
+        type: CARE_TYPE_ENUM.optional(),
+        since: z.string().trim().min(1).max(50).optional(),
+        status: z.enum(['active', 'archived', 'all']).default('active'),
+        limit: z.number().int().positive().max(200).default(50),
+      },
+    },
+    async ({ person, episode, type, since, status, limit }) => {
+      let sinceMs = null;
+      let sinceDateOnly = null;
+      if (since) {
+        if (/^\d{4}-\d{2}-\d{2}$/.test(since)) {
+          sinceDateOnly = since;
+        } else {
+          const parsed = Date.parse(since);
+          if (Number.isNaN(parsed)) {
+            return textResult({ error: `Invalid since value: "${since}".` }, true);
+          }
+          sinceMs = parsed;
+        }
+      }
+
+      const all = await getAllCareEntries();
+      const pFilter = person ? person.trim().toLowerCase() : null;
+      const eFilter = episode ? episode.trim().toLowerCase() : null;
+
+      const filtered = all.filter((c) => {
+        if (status !== 'all' && c.status !== status) return false;
+        if (pFilter && c.person.trim().toLowerCase() !== pFilter) return false;
+        if (eFilter && c.episode.trim().toLowerCase() !== eFilter) return false;
+        if (type && c.type !== type) return false;
+        if (sinceDateOnly) {
+          const ms = Date.parse(c.logged_at);
+          if (Number.isFinite(ms)) {
+            if (getTorontoToday(new Date(ms)) < sinceDateOnly) return false;
+          } else if (c.logged_at.slice(0, 10) < sinceDateOnly) {
+            return false;
+          }
+        } else if (sinceMs !== null) {
+          const ms = Date.parse(c.logged_at);
+          if (!Number.isFinite(ms) || ms < sinceMs) return false;
+        }
+        return true;
+      });
+
+      filtered.sort((a, b) => {
+        const ma = Date.parse(a.logged_at) || Date.parse(a.added_at) || 0;
+        const mb = Date.parse(b.logged_at) || Date.parse(b.added_at) || 0;
+        return mb - ma;
+      });
+
+      return textResult({
+        total_matching: filtered.length,
+        returned: Math.min(filtered.length, limit),
+        care_entries: filtered.slice(0, limit),
+      });
+    }
+  );
+
+  // 30. get_dose_status
+  server.registerTool(
+    'get_dose_status',
+    {
+      description:
+        'Pure read over the rolling 24h America/Toronto window for medication entries: returns doses_taken, last_dose_at, next_allowed_at, and can_take_now. Never provides medical advice.',
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+      inputSchema: {
+        person: z.string().trim().min(1).max(100),
+        medication: z.string().trim().min(1).max(200),
+        max_per_24h: z.number().int().positive().max(100),
+        min_hours_between: z.number().nonnegative().max(168),
+      },
+    },
+    async ({ person, medication, max_per_24h, min_hours_between }) => {
+      const all = await getAllCareEntries();
+      return textResult(
+        computeDoseStatus(all, { person, medication, max_per_24h, min_hours_between })
+      );
+    }
+  );
+
+  // 31. add_journal_entries
+  server.registerTool(
+    'add_journal_entries',
+    {
+      description:
+        'Batch-add personal journal, reading, learning, or idea entries to the journal worksheet. entry_date defaults to today in America/Toronto.',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+      inputSchema: {
+        items: z
+          .array(
+            z.object({
+              entry_date: DATE_YYYY_MM_DD.optional(),
+              kind: JOURNAL_KIND_ENUM.default('journal'),
+              title: z.string().trim().min(1).max(200),
+              body: z.string().trim().max(5000).optional(),
+              mood: z.number().int().min(1).max(5).optional(),
+              tags: z.string().trim().max(300).optional(),
+              source: z.string().trim().max(200).optional(),
+              progress: z.string().trim().max(100).optional(),
+              status: JOURNAL_STATUS_ENUM.default('active'),
+            })
+          )
+          .min(1)
+          .max(50),
+      },
+    },
+    async ({ items }) => {
+      const nowIso = new Date().toISOString();
+      const todayToronto = getTorontoToday();
+      const newRows = items.map((input) => ({
+        id: crypto.randomUUID().slice(0, 12),
+        entry_date: input.entry_date || todayToronto,
+        kind: input.kind,
+        title: input.title,
+        body: input.body || '',
+        mood: input.mood ?? null,
+        tags: input.tags || '',
+        source: input.source || '',
+        progress: input.progress || '',
+        status: input.status,
+        added_at: nowIso,
+        updated_at: nowIso,
+      }));
+      await appendJournalEntries(newRows);
+      return textResult({ added_count: newRows.length, journal_entries: newRows });
+    }
+  );
+
+  // 32. update_journal_entry
+  server.registerTool(
+    'update_journal_entry',
+    {
+      description:
+        'Update a journal entry by id (title, body, mood 1-5, tags, source, progress, kind, entry_date, or status active/archived). No hard deletes.',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+      inputSchema: {
+        id: z.string().trim().min(1),
+        entry_date: DATE_YYYY_MM_DD.optional(),
+        kind: JOURNAL_KIND_ENUM.optional(),
+        title: z.string().trim().min(1).max(200).optional(),
+        body: z.string().trim().max(5000).optional(),
+        mood: z.number().int().min(1).max(5).nullable().optional(),
+        tags: z.string().trim().max(300).optional(),
+        source: z.string().trim().max(200).optional(),
+        progress: z.string().trim().max(100).optional(),
+        status: JOURNAL_STATUS_ENUM.optional(),
+      },
+    },
+    async ({ id, ...patch }) => {
+      const hasPatch = Object.values(patch).some((v) => v !== undefined);
+      if (!hasPatch) {
+        return textResult({ error: 'Provide at least one field to update.' }, true);
+      }
+      const all = await getAllJournalEntries();
+      const target = all.find((j) => j.id === id);
+      if (!target) {
+        return textResult({ error: `No journal entry found with id "${id}".` }, true);
+      }
+      const updated = {
+        ...target,
+        ...(patch.entry_date !== undefined ? { entry_date: patch.entry_date } : {}),
+        ...(patch.kind !== undefined ? { kind: patch.kind } : {}),
+        ...(patch.title !== undefined ? { title: patch.title } : {}),
+        ...(patch.body !== undefined ? { body: patch.body } : {}),
+        ...(patch.mood !== undefined ? { mood: patch.mood } : {}),
+        ...(patch.tags !== undefined ? { tags: patch.tags } : {}),
+        ...(patch.source !== undefined ? { source: patch.source } : {}),
+        ...(patch.progress !== undefined ? { progress: patch.progress } : {}),
+        ...(patch.status !== undefined ? { status: patch.status } : {}),
+        updated_at: new Date().toISOString(),
+      };
+      await updateJournalEntryRow(target.rowNumber, target.id, updated);
+      return textResult({ updated: true, journal_entry: updated });
+    }
+  );
+
+  // 33. list_journal_entries
+  server.registerTool(
+    'list_journal_entries',
+    {
+      description:
+        'List journal/reading/learning/idea entries filtered by kind, tag, keyword query (searches title/body/tags), since/until (YYYY-MM-DD), and status.',
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+      inputSchema: {
+        kind: JOURNAL_KIND_ENUM.optional(),
+        tag: z.string().trim().min(1).max(100).optional(),
+        query: z.string().trim().min(1).max(200).optional(),
+        since: DATE_YYYY_MM_DD.optional(),
+        until: DATE_YYYY_MM_DD.optional(),
+        status: z.enum(['active', 'archived', 'all']).default('active'),
+        limit: z.number().int().positive().max(200).default(50),
+      },
+    },
+    async ({ kind, tag, query, since, until, status, limit }) => {
+      const all = await getAllJournalEntries();
+      const tagFilter = tag ? tag.trim().toLowerCase() : null;
+      const q = query ? query.trim().toLowerCase() : null;
+
+      const filtered = all.filter((j) => {
+        if (status !== 'all' && j.status !== status) return false;
+        if (kind && j.kind !== kind) return false;
+        if (since && (!j.entry_date || j.entry_date < since)) return false;
+        if (until && (!j.entry_date || j.entry_date > until)) return false;
+        if (tagFilter && !j.tags.toLowerCase().includes(tagFilter)) return false;
+        if (q) {
+          const hay = `${j.title} ${j.body} ${j.tags}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      filtered.sort((a, b) => {
+        const dCmp = (b.entry_date || '').localeCompare(a.entry_date || '');
+        if (dCmp !== 0) return dCmp;
+        return (b.added_at || '').localeCompare(a.added_at || '');
+      });
+
+      return textResult({
+        total_matching: filtered.length,
+        returned: Math.min(filtered.length, limit),
+        journal_entries: filtered.slice(0, limit),
       });
     }
   );

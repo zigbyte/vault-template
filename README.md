@@ -18,6 +18,8 @@ Designed so an AI assistant can track what ingredients and frozen meals you have
   * `kitchen_tools` (`id`, `name`, `category`, `brand`, `model`, `size_or_capacity`, `material`, `quantity`, `location`, `care_notes`, `status`, `added_at`, `updated_at`) — cookware, appliances, knives, and storage tools.
   * `purchases` (`id`, `item`, `store`, `order_number`, `order_date`, `total`, `currency`, `payment_last4`, `status`, `carrier`, `tracking_number`, `delivered_date`, `return_window_days`, `return_by`, `warranty_months`, `warranty_until`, `credits_note`, `linked_id`, `notes`, `added_at`, `updated_at`) — durable orders, tracking, return windows, and warranties.
   * `subscriptions` (`id`, `service`, `plan`, `price`, `currency`, `billing_cycle`, `next_renewal`, `auto_renew`, `payment_last4`, `cancel_url`, `status`, `decision`, `notes`, `added_at`, `updated_at`) — recurring subscriptions and renewal tracking.
+  * `care_log` (`id`, `person`, `logged_at`, `type`, `value`, `unit`, `medication`, `dose`, `notes`, `episode`, `status`, `added_at`, `updated_at`) — household health care log for family members (temperatures, medications, symptoms, fluids, notes, calls).
+  * `journal` (`id`, `entry_date`, `kind`, `title`, `body`, `mood`, `tags`, `source`, `progress`, `status`, `added_at`, `updated_at`) — personal notes, reading/learning log, and ideas.
 * **Authentication (Service Account + MCP OAuth 2.1):**
   * **Cloud Run $\rightarrow$ Google Sheets:** A Google Cloud **Service Account** (`GOOGLE_SERVICE_ACCOUNT_JSON`) signs short-lived RS256 JWTs using Node's built-in `node:crypto`—no browser login and **no 7-day OAuth Testing expiration**.
   * **Gemini / Remote Clients $\rightarrow$ Cloud Run:** Built-in **MCP OAuth 2.1** (`RFC 9728`, `RFC 8414`, `RFC 7591` Dynamic Client Registration + PKCE) gated by your `MCP_AUTH_TOKEN` passcode.
@@ -52,6 +54,13 @@ Designed so an AI assistant can track what ingredients and frozen meals you have
 24. `update_subscription` — Update subscription price, `next_renewal`, `auto_renew`, `status`, or `decision` (`keep` | `review` | `cancel`).
 25. `list_subscriptions` — Filter subscriptions by `status`, `decision`, `billing_cycle`, or keyword.
 26. `get_subscription_report` — Upcoming renewals (`days_ahead=30`), monthly + yearly totals per currency, and items flagged `review`/`cancel` (`America/Toronto`).
+27. `add_care_entries` — Batch-add household `care_log` entries (`temperature` | `medication` | `symptom` | `fluids` | `note` | `call`) with Toronto ISO timestamps.
+28. `update_care_entry` — Update a `care_log` entry by `id` (fix `logged_at`, dose, notes, episode, or `status`: `active` | `archived`).
+29. `list_care_entries` — Filter `care_log` entries by `person`, `episode`, `type`, `since`, or `status`.
+30. `get_dose_status` — Pure read over the rolling 24h `America/Toronto` window for medication entries (`doses_taken`, `last_dose_at`, `next_allowed_at`, `can_take_now`; no medical advice).
+31. `add_journal_entries` — Batch-add personal `journal` / `reading` / `learning` / `idea` entries (`entry_date` defaults to today in `America/Toronto`).
+32. `update_journal_entry` — Update a `journal` entry by `id` (including `mood` 1–5, `source`, `progress`, `tags`, or `status`: `active` | `archived`).
+33. `list_journal_entries` — Filter `journal` entries by `kind`, `tag`, keyword `query` (`title`/`body`/`tags`), `since`/`until`, or `status`.
 
 ### What You Can Do (Sample Prompts)
 

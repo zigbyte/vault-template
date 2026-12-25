@@ -136,6 +136,37 @@ export const SUBSCRIPTIONS_HEADERS = [
   'updated_at',
 ];
 
+export const CARE_LOG_HEADERS = [
+  'id',
+  'person',
+  'logged_at',
+  'type',
+  'value',
+  'unit',
+  'medication',
+  'dose',
+  'notes',
+  'episode',
+  'status',
+  'added_at',
+  'updated_at',
+];
+
+export const JOURNAL_HEADERS = [
+  'id',
+  'entry_date',
+  'kind',
+  'title',
+  'body',
+  'mood',
+  'tags',
+  'source',
+  'progress',
+  'status',
+  'added_at',
+  'updated_at',
+];
+
 const TORONTO_TZ = 'America/Toronto';
 
 export function getTorontoToday(now = new Date()) {
@@ -145,6 +176,40 @@ export function getTorontoToday(now = new Date()) {
     month: '2-digit',
     day: '2-digit',
   }).format(now);
+}
+
+export function getTorontoIsoNow(now = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: TORONTO_TZ,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).formatToParts(now);
+
+  const map = {};
+  for (const p of parts) {
+    if (p.type !== 'literal') map[p.type] = p.value;
+  }
+  const hh = map.hour === '24' ? '00' : map.hour;
+  const localAsUtcMs = Date.UTC(
+    Number(map.year),
+    Number(map.month) - 1,
+    Number(map.day),
+    Number(hh),
+    Number(map.minute),
+    Number(map.second)
+  );
+  const utcSecMs = Math.floor(now.getTime() / 1000) * 1000;
+  const offsetMin = Math.round((localAsUtcMs - utcSecMs) / 60000);
+  const sign = offsetMin >= 0 ? '+' : '-';
+  const absMin = Math.abs(offsetMin);
+  const offH = String(Math.floor(absMin / 60)).padStart(2, '0');
+  const offM = String(absMin % 60).padStart(2, '0');
+  return `${map.year}-${map.month}-${map.day}T${hh}:${map.minute}:${map.second}${sign}${offH}:${offM}`;
 }
 
 export function addDaysToYyyyMmDd(dateStr, days) {
@@ -332,6 +397,12 @@ export async function ensureInitialized() {
       if (!existingTitles.has('subscriptions')) {
         requests.push({ addSheet: { properties: { title: 'subscriptions' } } });
       }
+      if (!existingTitles.has('care_log')) {
+        requests.push({ addSheet: { properties: { title: 'care_log' } } });
+      }
+      if (!existingTitles.has('journal')) {
+        requests.push({ addSheet: { properties: { title: 'journal' } } });
+      }
       if (requests.length > 0) {
         await sheetsFetch(`${SHEETS_API}/${encodedId}:batchUpdate`, {
           method: 'POST',
@@ -340,7 +411,7 @@ export async function ensureInitialized() {
       }
 
       const headerBatch = await sheetsFetch(
-        `${SHEETS_API}/${encodedId}/values:batchGet?ranges=items!A1:M1&ranges=inventory_log!A1:G1&ranges=recipes!A1:L1&ranges=receipts!A1:F1&ranges=budgets!A1:E1&ranges=gym_equipment!A1:K1&ranges=kitchen_tools!A1:M1&ranges=purchases!A1:U1&ranges=subscriptions!A1:O1`
+        `${SHEETS_API}/${encodedId}/values:batchGet?ranges=items!A1:M1&ranges=inventory_log!A1:G1&ranges=recipes!A1:L1&ranges=receipts!A1:F1&ranges=budgets!A1:E1&ranges=gym_equipment!A1:K1&ranges=kitchen_tools!A1:M1&ranges=purchases!A1:U1&ranges=subscriptions!A1:O1&ranges=care_log!A1:M1&ranges=journal!A1:L1`
       );
       const ranges = headerBatch.valueRanges || [];
       const itemsHeaderRow = ranges[0]?.values?.[0] || [];
@@ -352,6 +423,8 @@ export async function ensureInitialized() {
       const kitchenHeaderMissing = !ranges[6]?.values || ranges[6].values.length === 0;
       const purchasesHeaderMissing = !ranges[7]?.values || ranges[7].values.length === 0;
       const subscriptionsHeaderMissing = !ranges[8]?.values || ranges[8].values.length === 0;
+      const careLogHeaderMissing = !ranges[9]?.values || ranges[9].values.length === 0;
+      const journalHeaderMissing = !ranges[10]?.values || ranges[10].values.length === 0;
 
       const headerUpdates = [];
       if (itemsHeaderRow.length === 0) {
@@ -386,6 +459,12 @@ export async function ensureInitialized() {
       }
       if (subscriptionsHeaderMissing) {
         headerUpdates.push({ range: 'subscriptions!A1:O1', values: [SUBSCRIPTIONS_HEADERS] });
+      }
+      if (careLogHeaderMissing) {
+        headerUpdates.push({ range: 'care_log!A1:M1', values: [CARE_LOG_HEADERS] });
+      }
+      if (journalHeaderMissing) {
+        headerUpdates.push({ range: 'journal!A1:L1', values: [JOURNAL_HEADERS] });
       }
       if (headerUpdates.length > 0) {
         await sheetsFetch(`${SHEETS_API}/${encodedId}/values:batchUpdate`, {
@@ -1187,5 +1266,152 @@ export async function updateSubscriptionRow(rowNumber, expectedId, sub) {
     expectedId,
     rowValues: subscriptionToRow(sub),
     label: 'Subscription',
+  });
+}
+
+function rowToCareEntry(row, rowNumber) {
+  return {
+    rowNumber,
+    id: row[0] || '',
+    person: row[1] || '',
+    logged_at: row[2] || '',
+    type: row[3] || 'note',
+    value: row[4] === undefined || row[4] === null ? '' : String(row[4]),
+    unit: row[5] || '',
+    medication: row[6] || '',
+    dose: row[7] || '',
+    notes: row[8] || '',
+    episode: row[9] || '',
+    status: row[10] || 'active',
+    added_at: row[11] || '',
+    updated_at: row[12] || '',
+  };
+}
+
+function careEntryToRow(c) {
+  return [
+    c.id,
+    c.person || '',
+    c.logged_at || '',
+    c.type || 'note',
+    c.value ?? '',
+    c.unit || '',
+    c.medication || '',
+    c.dose || '',
+    c.notes || '',
+    c.episode || '',
+    c.status || 'active',
+    c.added_at,
+    c.updated_at,
+  ];
+}
+
+export async function getAllCareEntries() {
+  const spreadsheetId = await ensureInitialized();
+  const encodedId = encodeURIComponent(spreadsheetId);
+  const data = await sheetsFetch(
+    `${SHEETS_API}/${encodedId}/values/care_log!A2:M?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING`
+  );
+  return (data.values || [])
+    .map((row, idx) => rowToCareEntry(row, idx + 2))
+    .filter((c) => c.id || c.person);
+}
+
+export async function appendCareEntries(list) {
+  return withWriteLock(async () => {
+    const spreadsheetId = await ensureInitialized();
+    const encodedId = encodeURIComponent(spreadsheetId);
+    await sheetsFetch(
+      `${SHEETS_API}/${encodedId}/values/care_log!A:M:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ values: list.map(careEntryToRow) }),
+      }
+    );
+  });
+}
+
+export async function updateCareEntryRow(rowNumber, expectedId, entry) {
+  return updateRowById({
+    tab: 'care_log',
+    lastCol: 'M',
+    rowNumber,
+    expectedId,
+    rowValues: careEntryToRow(entry),
+    label: 'Care entry',
+  });
+}
+
+function rowToJournalEntry(row, rowNumber) {
+  const rawMood = row[5];
+  const mood =
+    rawMood === '' || rawMood === undefined || rawMood === null ? null : Number(rawMood);
+  return {
+    rowNumber,
+    id: row[0] || '',
+    entry_date: row[1] || '',
+    kind: row[2] || 'journal',
+    title: row[3] || '',
+    body: row[4] || '',
+    mood: Number.isFinite(mood) ? mood : null,
+    tags: row[6] || '',
+    source: row[7] || '',
+    progress: row[8] || '',
+    status: row[9] || 'active',
+    added_at: row[10] || '',
+    updated_at: row[11] || '',
+  };
+}
+
+function journalEntryToRow(j) {
+  return [
+    j.id,
+    j.entry_date || '',
+    j.kind || 'journal',
+    j.title || '',
+    j.body || '',
+    j.mood === null || j.mood === undefined ? '' : j.mood,
+    j.tags || '',
+    j.source || '',
+    j.progress || '',
+    j.status || 'active',
+    j.added_at,
+    j.updated_at,
+  ];
+}
+
+export async function getAllJournalEntries() {
+  const spreadsheetId = await ensureInitialized();
+  const encodedId = encodeURIComponent(spreadsheetId);
+  const data = await sheetsFetch(
+    `${SHEETS_API}/${encodedId}/values/journal!A2:L?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING`
+  );
+  return (data.values || [])
+    .map((row, idx) => rowToJournalEntry(row, idx + 2))
+    .filter((j) => j.id || j.title);
+}
+
+export async function appendJournalEntries(list) {
+  return withWriteLock(async () => {
+    const spreadsheetId = await ensureInitialized();
+    const encodedId = encodeURIComponent(spreadsheetId);
+    await sheetsFetch(
+      `${SHEETS_API}/${encodedId}/values/journal!A:L:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ values: list.map(journalEntryToRow) }),
+      }
+    );
+  });
+}
+
+export async function updateJournalEntryRow(rowNumber, expectedId, entry) {
+  return updateRowById({
+    tab: 'journal',
+    lastCol: 'L',
+    rowNumber,
+    expectedId,
+    rowValues: journalEntryToRow(entry),
+    label: 'Journal entry',
   });
 }

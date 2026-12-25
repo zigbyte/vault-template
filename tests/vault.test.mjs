@@ -5,15 +5,18 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { createVaultServer } from '../index.mjs';
+import { computeDoseStatus, createVaultServer } from '../index.mjs';
 import {
   addDaysToYyyyMmDd,
   addMonthsClamped,
+  CARE_LOG_HEADERS,
   computePurchaseDerivedDates,
   ensureInitialized,
+  getTorontoIsoNow,
   getTorontoToday,
   GYM_EQUIPMENT_HEADERS,
   ITEMS_HEADERS,
+  JOURNAL_HEADERS,
   KITCHEN_TOOLS_HEADERS,
   PURCHASES_HEADERS,
   resetInitCacheForTest,
@@ -72,7 +75,7 @@ test('renewal window across month and year boundaries (including leap year)', ()
   assert.equal(addDaysToYyyyMmDd('2025-02-28', 2), '2025-03-02');
 });
 
-test('ensureInitialized is idempotent on a sheet with the 6 existing tabs', async () => {
+test('ensureInitialized is idempotent on a sheet with the 9 existing tabs', async () => {
   resetInitCacheForTest();
   const prevSheetId = process.env.GOOGLE_SPREADSHEET_ID;
   const prevSa = process.env.GOOGLE_SERVICE_ACCOUNT_JSON;
@@ -112,6 +115,9 @@ test('ensureInitialized is idempotent on a sheet with the 6 existing tabs', asyn
             { properties: { title: 'receipts' } },
             { properties: { title: 'budgets' } },
             { properties: { title: 'gym_equipment' } },
+            { properties: { title: 'kitchen_tools' } },
+            { properties: { title: 'purchases' } },
+            { properties: { title: 'subscriptions' } },
           ],
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
@@ -127,9 +133,11 @@ test('ensureInitialized is idempotent on a sheet with the 6 existing tabs', asyn
             { values: [['id', 'date']] },
             { values: [['id', 'period']] },
             { values: [GYM_EQUIPMENT_HEADERS] },
-            { values: [] }, // kitchen_tools missing
-            { values: [] }, // purchases missing
-            { values: [] }, // subscriptions missing
+            { values: [KITCHEN_TOOLS_HEADERS] },
+            { values: [PURCHASES_HEADERS] },
+            { values: [SUBSCRIPTIONS_HEADERS] },
+            { values: [] }, // care_log missing
+            { values: [] }, // journal missing
           ],
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
@@ -149,18 +157,17 @@ test('ensureInitialized is idempotent on a sheet with the 6 existing tabs', asyn
     assert.ok(batchUpdateCall);
     assert.deepEqual(
       batchUpdateCall.body.requests.map((r) => r.addSheet.properties.title),
-      ['kitchen_tools', 'purchases', 'subscriptions']
+      ['care_log', 'journal']
     );
 
     const valuesBatchUpdate = calls.find((c) => c.url.includes('/values:batchUpdate'));
     assert.ok(valuesBatchUpdate);
     assert.deepEqual(
       valuesBatchUpdate.body.data.map((d) => d.range),
-      ['kitchen_tools!A1:M1', 'purchases!A1:U1', 'subscriptions!A1:O1']
+      ['care_log!A1:M1', 'journal!A1:L1']
     );
-    assert.deepEqual(valuesBatchUpdate.body.data[0].values[0], KITCHEN_TOOLS_HEADERS);
-    assert.deepEqual(valuesBatchUpdate.body.data[1].values[0], PURCHASES_HEADERS);
-    assert.deepEqual(valuesBatchUpdate.body.data[2].values[0], SUBSCRIPTIONS_HEADERS);
+    assert.deepEqual(valuesBatchUpdate.body.data[0].values[0], CARE_LOG_HEADERS);
+    assert.deepEqual(valuesBatchUpdate.body.data[1].values[0], JOURNAL_HEADERS);
 
     // Second call is idempotent (cached, no extra Sheets calls)
     const countAfterFirst = calls.length;
@@ -182,7 +189,7 @@ test('ensureInitialized is idempotent on a sheet with the 6 existing tabs', asyn
   }
 });
 
-test('stdio MCP server exports non-empty inputSchema.properties for all parameterized tools', async () => {
+test('stdio MCP server exports non-empty inputSchema.properties for all 32 parameterized tools', async () => {
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [path.join(VAULT_ROOT, 'index.mjs')],
@@ -193,7 +200,7 @@ test('stdio MCP server exports non-empty inputSchema.properties for all paramete
 
   try {
     const { tools } = await client.listTools();
-    assert.equal(tools.length, 26);
+    assert.equal(tools.length, 33);
 
     const emptySchemaTools = tools.filter(
       (t) => !t.inputSchema?.properties || Object.keys(t.inputSchema.properties).length === 0
@@ -201,18 +208,25 @@ test('stdio MCP server exports non-empty inputSchema.properties for all paramete
     assert.deepEqual(
       emptySchemaTools.map((t) => t.name),
       ['get_inventory_summary'],
-      'Only get_inventory_summary should have empty properties; all other 25 tools must expose parameters'
+      'Only get_inventory_summary should have empty properties; all other 32 tools must expose parameters'
     );
 
-    const fixedTools = [
+    const checkedTools = [
       'consume_or_update_item',
       'log_recipe',
       'update_gym_equipment',
       'update_kitchen_tool',
       'update_purchase',
       'update_subscription',
+      'add_care_entries',
+      'update_care_entry',
+      'list_care_entries',
+      'get_dose_status',
+      'add_journal_entries',
+      'update_journal_entry',
+      'list_journal_entries',
     ];
-    for (const name of fixedTools) {
+    for (const name of checkedTools) {
       const tool = tools.find((t) => t.name === name);
       assert.ok(tool, `Missing tool ${name}`);
       const keys = Object.keys(tool.inputSchema?.properties || {});
@@ -391,6 +405,281 @@ test('update_purchase works by id and order_number, rejects missing identifier, 
     const subReportJson = JSON.parse(subReportRes.content[0].text);
     assert.equal(subReportJson.totals_by_currency.CAD.monthly_equivalent, 50);
     assert.equal(subReportJson.totals_by_currency.UNKNOWN.monthly_equivalent, 10);
+  } finally {
+    await client.close();
+    await server.close();
+    globalThis.fetch = origFetch;
+    resetInitCacheForTest();
+    if (prevSheetId === undefined) delete process.env.GOOGLE_SPREADSHEET_ID;
+    else process.env.GOOGLE_SPREADSHEET_ID = prevSheetId;
+    if (prevSa !== undefined) process.env.GOOGLE_SERVICE_ACCOUNT_JSON = prevSa;
+    if (prevClientId === undefined) delete process.env.GOOGLE_CLIENT_ID;
+    else process.env.GOOGLE_CLIENT_ID = prevClientId;
+    if (prevClientSecret === undefined) delete process.env.GOOGLE_CLIENT_SECRET;
+    else process.env.GOOGLE_CLIENT_SECRET = prevClientSecret;
+    if (prevRefresh === undefined) delete process.env.GOOGLE_REFRESH_TOKEN;
+    else process.env.GOOGLE_REFRESH_TOKEN = prevRefresh;
+  }
+});
+
+test('rolling 24h dose window across midnight and DST + next_allowed_at math', () => {
+  // 1. Across midnight EST: dose at 22:00 Dec 24, check at 02:30 Dec 25 (4.5h later)
+  const midnightEntries = [
+    {
+      id: 'c1',
+      person: 'Leo',
+      logged_at: '2026-12-24T22:00:00-05:00',
+      type: 'medication',
+      medication: 'Acetaminophen',
+      status: 'active',
+    },
+    {
+      // Archived entry must be ignored
+      id: 'c2',
+      person: 'Leo',
+      logged_at: '2026-12-25T01:00:00-05:00',
+      type: 'medication',
+      medication: 'Acetaminophen',
+      status: 'archived',
+    },
+  ];
+  const resMidnight = computeDoseStatus(midnightEntries, {
+    person: 'leo',
+    medication: 'acetaminophen',
+    max_per_24h: 4,
+    min_hours_between: 6,
+    now: new Date('2026-12-25T02:30:00-05:00'),
+  });
+  assert.equal(resMidnight.doses_taken, 1);
+  assert.equal(resMidnight.last_dose_at, '2026-12-24T22:00:00-05:00');
+  assert.equal(resMidnight.next_allowed_at, '2026-12-25T04:00:00-05:00');
+  assert.equal(resMidnight.can_take_now, false);
+
+  // 2. Across DST spring-forward (2026-03-08 02:00 EST -> 03:00 EDT):
+  // Dose at 00:30 EST, min_hours_between = 4 -> 05:30 EDT (4 real hours later)
+  const dstEntries = [
+    {
+      id: 'c3',
+      person: 'Leo',
+      logged_at: '2026-03-08T00:30:00-05:00',
+      type: 'medication',
+      medication: 'Ibuprofen',
+      status: 'active',
+    },
+  ];
+  const resDstSpring = computeDoseStatus(dstEntries, {
+    person: 'Leo',
+    medication: 'Ibuprofen',
+    max_per_24h: 4,
+    min_hours_between: 4,
+    now: new Date('2026-03-08T04:30:00-04:00'),
+  });
+  assert.equal(resDstSpring.doses_taken, 1);
+  assert.equal(resDstSpring.next_allowed_at, '2026-03-08T05:30:00-04:00');
+  assert.equal(resDstSpring.can_take_now, false);
+
+  // 3. Max doses per 24h cap reached: 4 doses spaced 4h apart, min_hours_between = 4,
+  // 5th dose is blocked until oldest dose in window ages out at +24h.
+  const capEntries = [
+    {
+      id: 'd1',
+      person: 'Leo',
+      logged_at: '2026-12-24T08:00:00-05:00',
+      type: 'medication',
+      medication: 'Ibuprofen',
+      status: 'active',
+    },
+    {
+      id: 'd2',
+      person: 'Leo',
+      logged_at: '2026-12-24T12:00:00-05:00',
+      type: 'medication',
+      medication: 'Ibuprofen',
+      status: 'active',
+    },
+    {
+      id: 'd3',
+      person: 'Leo',
+      logged_at: '2026-12-24T16:00:00-05:00',
+      type: 'medication',
+      medication: 'Ibuprofen',
+      status: 'active',
+    },
+    {
+      id: 'd4',
+      person: 'Leo',
+      logged_at: '2026-12-24T20:00:00-05:00',
+      type: 'medication',
+      medication: 'Ibuprofen',
+      status: 'active',
+    },
+  ];
+  const resCap = computeDoseStatus(capEntries, {
+    person: 'Leo',
+    medication: 'Ibuprofen',
+    max_per_24h: 4,
+    min_hours_between: 4,
+    now: new Date('2026-12-25T01:00:00-05:00'),
+  });
+  assert.equal(resCap.doses_taken, 4);
+  assert.equal(resCap.can_take_now, false);
+  assert.equal(resCap.next_allowed_at, '2026-12-25T08:00:00-05:00');
+});
+
+test('journal entry_date defaults to Toronto today at 23:30 local and keyword search works', async () => {
+  // Verify Toronto ISO & date helpers at 23:30 local (04:30 UTC next day in EST)
+  assert.equal(getTorontoIsoNow(new Date('2026-12-26T04:30:00Z')), '2026-12-25T23:30:00-05:00');
+  assert.equal(getTorontoToday(new Date('2026-12-26T04:30:00Z')), '2026-12-25');
+
+  resetInitCacheForTest();
+  const prevSheetId = process.env.GOOGLE_SPREADSHEET_ID;
+  const prevSa = process.env.GOOGLE_SERVICE_ACCOUNT_JSON;
+  const prevClientId = process.env.GOOGLE_CLIENT_ID;
+  const prevClientSecret = process.env.GOOGLE_CLIENT_SECRET;
+  const prevRefresh = process.env.GOOGLE_REFRESH_TOKEN;
+  const origFetch = globalThis.fetch;
+
+  process.env.GOOGLE_SPREADSHEET_ID = '1TestSheetId1234567890';
+  delete process.env.GOOGLE_SERVICE_ACCOUNT_JSON;
+  process.env.GOOGLE_CLIENT_ID = 'test-client-id';
+  process.env.GOOGLE_CLIENT_SECRET = 'test-client-secret';
+  process.env.GOOGLE_REFRESH_TOKEN = 'test-refresh-token';
+
+  const journalRows = [
+    [
+      'jrn-001',
+      '2026-12-24',
+      'reading',
+      'Designing Data-Intensive Applications',
+      'Notes on replication lag and read-your-writes consistency.',
+      4,
+      'systems, distributed',
+      'ZigReader',
+      'ch 5',
+      'active',
+      '2026-12-24T15:00:00Z',
+      '2026-12-24T15:00:00Z',
+    ],
+    [
+      'jrn-002',
+      '2026-12-25',
+      'idea',
+      'Weekend sourdough hydration test',
+      'Try 78% hydration with autolyse.',
+      5,
+      'baking, bread',
+      '',
+      '',
+      'active',
+      '2026-12-25T15:00:00Z',
+      '2026-12-25T15:00:00Z',
+    ],
+  ];
+  let appendedJournal = null;
+
+  globalThis.fetch = async (url, init = {}) => {
+    const u = decodeURIComponent(String(url));
+    if (u.startsWith('https://oauth2.googleapis.com/token')) {
+      return new Response(JSON.stringify({ access_token: 'mock-token', expires_in: 3600 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (u.includes('?fields=sheets.properties.title')) {
+      return new Response(
+        JSON.stringify({
+          sheets: [
+            { properties: { title: 'items' } },
+            { properties: { title: 'inventory_log' } },
+            { properties: { title: 'recipes' } },
+            { properties: { title: 'receipts' } },
+            { properties: { title: 'budgets' } },
+            { properties: { title: 'gym_equipment' } },
+            { properties: { title: 'kitchen_tools' } },
+            { properties: { title: 'purchases' } },
+            { properties: { title: 'subscriptions' } },
+            { properties: { title: 'care_log' } },
+            { properties: { title: 'journal' } },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (u.includes('/values:batchGet')) {
+      return new Response(
+        JSON.stringify({
+          valueRanges: [
+            { values: [ITEMS_HEADERS] },
+            { values: [['id']] },
+            { values: [['id']] },
+            { values: [['id']] },
+            { values: [['id']] },
+            { values: [GYM_EQUIPMENT_HEADERS] },
+            { values: [KITCHEN_TOOLS_HEADERS] },
+            { values: [PURCHASES_HEADERS] },
+            { values: [SUBSCRIPTIONS_HEADERS] },
+            { values: [CARE_LOG_HEADERS] },
+            { values: [JOURNAL_HEADERS] },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (u.includes('/values/journal!A2:L')) {
+      return new Response(JSON.stringify({ values: journalRows }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (u.includes('/values/journal!A:L:append')) {
+      appendedJournal = JSON.parse(String(init.body));
+      return new Response(JSON.stringify({}), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({}), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+
+  const server = createVaultServer();
+  const client = new Client({ name: 'journal-test-client', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+  try {
+    // Keyword search matches body
+    const bodySearch = await client.callTool({
+      name: 'list_journal_entries',
+      arguments: { query: 'replication' },
+    });
+    const bodyJson = JSON.parse(bodySearch.content[0].text);
+    assert.equal(bodyJson.total_matching, 1);
+    assert.equal(bodyJson.journal_entries[0].id, 'jrn-001');
+
+    // Keyword search matches tags
+    const tagSearch = await client.callTool({
+      name: 'list_journal_entries',
+      arguments: { query: 'baking' },
+    });
+    const tagJson = JSON.parse(tagSearch.content[0].text);
+    assert.equal(tagJson.total_matching, 1);
+    assert.equal(tagJson.journal_entries[0].id, 'jrn-002');
+
+    // add_journal_entries defaults entry_date to Toronto today
+    const addRes = await client.callTool({
+      name: 'add_journal_entries',
+      arguments: {
+        items: [{ kind: 'learning', title: 'Test Note', source: 'ElevenReader', progress: '62%' }],
+      },
+    });
+    assert.equal(addRes.isError, undefined);
+    const addJson = JSON.parse(addRes.content[0].text);
+    assert.equal(addJson.journal_entries[0].entry_date, getTorontoToday());
+    assert.ok(appendedJournal);
+
+    // update_journal_entry with no patch fields returns clean error
+    const emptyPatchRes = await client.callTool({
+      name: 'update_journal_entry',
+      arguments: { id: 'jrn-001' },
+    });
+    assert.equal(emptyPatchRes.isError, true);
   } finally {
     await client.close();
     await server.close();
